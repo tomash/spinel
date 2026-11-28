@@ -35,7 +35,12 @@ int sp_gc_obj_budget_fixed = 0;
 /* SPINEL_GC_HEADROOM_KB: the most the adaptive threshold adds to the bytes
    that survived a collection. 0, the default, leaves it at twice the
    survivors. Scaled by the worker pool as the floor is. */
-static size_t sp_gc_headroom = 0;
+/* -DSP_GC_HEADROOM_KB=<n> sets the default at build time (a part with no
+   environment, whose 16 KB heap cannot carry twice its survivors). */
+#ifndef SP_GC_HEADROOM_KB
+#define SP_GC_HEADROOM_KB 0
+#endif
+static size_t sp_gc_headroom = (size_t)SP_GC_HEADROOM_KB * 1024;
 
 const char sp_str_empty_data[] = "\xff";
 /* nil.to_s, true.to_s and false.to_s answer FROZEN Strings in CRuby: a
@@ -61,6 +66,11 @@ SP_TLS int sp_ffi_bin_len = 0;   /* see sp_alloc.h: byte count for :binstr / :cb
 
 /* Object-heap collection threshold (was per-TU static in spinel_rt.h; now
    shared so sp_gc_alloc can live in sp_alloc.h and lib TUs allocate too). */
+/* The first collection's trigger: -DSP_GC_THRESHOLD_KB=<n> on a part whose
+   heap is smaller than the default 256 KB (a 16 KB heap ran out before it). */
+#if !defined(SP_GC_THRESHOLD_INIT) && defined(SP_GC_THRESHOLD_KB)
+#define SP_GC_THRESHOLD_INIT ((size_t)SP_GC_THRESHOLD_KB * 1024)
+#endif
 #ifndef SP_GC_THRESHOLD_INIT
 #define SP_GC_THRESHOLD_INIT (256 * 1024)
 #endif
