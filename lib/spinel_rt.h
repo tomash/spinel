@@ -12341,7 +12341,77 @@ static inline sp_RbVal sp_json_walk_options(void *w) {
    for these hooks to walk or render, and JSON.parse and Marshal.load, which
    build them, answer a poly value; it installs none of them, so the walkers
    and renderers stay out of the link. */
-#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES)
+#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_FLAT_ARRAYS_ONLY)
+/* The only containers the program has are Integer, Float and String Arrays
+   (the compiler's SP_TU_FLAT_ARRAYS_ONLY), so the hooks walk and render
+   those and their elements and nothing else: sp_poly_inspect / sp_poly_to_s
+   name every builtin class, and with them the whole render bank (Complex,
+   Time, JSON, bignum, float formatting: ~100 KB on a 32-bit MCU) stayed in
+   the link of `"a b".split(" ")`. No Float Array: no float formatting. */
+static int sp_flat_kind(sp_RbVal v) {
+  if (v.tag != SP_TAG_OBJ) return 0;
+  return v.cls_id == SP_BUILTIN_INT_ARRAY || v.cls_id == SP_BUILTIN_STR_ARRAY
+#ifndef SP_TU_FLAT_NO_FLOAT
+      || v.cls_id == SP_BUILTIN_FLT_ARRAY
+#endif
+      ;
+}
+static sp_int sp_flat_len(sp_RbVal v) {
+  if (!sp_flat_kind(v) || !v.v.p) return 0;
+  if (v.cls_id == SP_BUILTIN_INT_ARRAY) return sp_IntArray_length((sp_IntArray *)v.v.p);
+  if (v.cls_id == SP_BUILTIN_STR_ARRAY) return sp_StrArray_length((sp_StrArray *)v.v.p);
+#ifndef SP_TU_FLAT_NO_FLOAT
+  return sp_FloatArray_length((sp_FloatArray *)v.v.p);
+#else
+  return 0;
+#endif
+}
+static sp_RbVal sp_flat_aref(sp_RbVal a, sp_int i) {
+  sp_int n = sp_flat_len(a);
+  if (i < 0) i += n;
+  if (i < 0 || i >= n) return sp_box_nil();
+  if (a.cls_id == SP_BUILTIN_INT_ARRAY) return sp_IntArray_box_elem((sp_IntArray *)a.v.p, i);
+  if (a.cls_id == SP_BUILTIN_STR_ARRAY) return SP_SEBOX(((sp_StrArray *)a.v.p)->data[i]);
+#ifndef SP_TU_FLAT_NO_FLOAT
+  return sp_FloatArray_box_elem((sp_FloatArray *)a.v.p, i);
+#else
+  return sp_box_nil();
+#endif
+}
+static const char *sp_flat_render(sp_RbVal v, int inspect) {
+  switch (v.tag) {
+    case SP_TAG_INT:  return sp_int_to_s(v.v.i);
+#ifndef SP_TU_FLAT_NO_FLOAT
+    case SP_TAG_FLT:  return sp_float_to_s(v.v.f);
+#endif
+    case SP_TAG_BOOL: return v.v.b ? sp_str_frozen_true : sp_str_frozen_false;
+    case SP_TAG_NIL:  return inspect ? SPL("nil") : sp_str_empty;
+    case SP_TAG_OBJ:
+      if (v.cls_id == SP_BUILTIN_STRBUF)
+        return inspect ? sp_str_inspect(sp_String_cstr((sp_String *)v.v.p)) : sp_String_cstr((sp_String *)v.v.p);
+      if (sp_flat_kind(v)) {
+        /* where the program reopens Array#inspect, as sp_poly_inspect */
+        if (sp_array_user_inspect_fn && !sp_pp_printing) {
+          const char *r = sp_array_user_inspect_fn(v);
+          if (r) return r;
+        }
+        return v.v.p ? sp_inspect_container(v) : SPL("nil");
+      }
+      break;
+    default: break;
+  }
+  return SPL("#<Object>");
+}
+static const char *sp_flat_inspect(sp_RbVal v) { return sp_flat_render(v, 1); }
+static const char *sp_flat_to_s(sp_RbVal v) { return sp_flat_render(v, 0); }
+SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
+  sp_json_kind_fn = sp_flat_kind;
+  sp_json_len_fn = sp_flat_len;
+  sp_json_aref_fn = sp_flat_aref;
+  sp_poly_inspect_fn = sp_flat_inspect;
+  sp_poly_to_s_fn = sp_flat_to_s;
+}
+#elif !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES)
 SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
   sp_json_kind_fn = sp_json_kind;
   sp_json_len_fn = sp_poly_length;

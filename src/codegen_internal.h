@@ -1315,6 +1315,8 @@ typedef struct {
   int re_init_needed, exc_reinit_hook;
   unsigned char *pruned_consts, *pruned_const_nodes;
   int pruned_consts_n, pruned_const_nodes_n, pruned_const_any;
+  /* MCU (mcu-trim): which small poly renderer the program can take */
+  int tu_nonflat_poly, tu_flat_float;
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
@@ -1322,6 +1324,8 @@ static inline void cg_prog_flags_reset(void) {
   free(g_cgp.pruned_const_nodes);
   memset(&g_cgp, 0, sizeof g_cgp);
   g_cgp.tu_poly_values = 1;
+  g_cgp.tu_nonflat_poly = 1;   /* a poly value other than an Integer, Float or String Array: else SP_TU_FLAT_ARRAYS_ONLY */
+  g_cgp.tu_flat_float = 1;     /* a Float Array among them */
 }
 #define g_uses_symbols            (g_cgp.uses_symbols)
 #define g_uses_marshal            (g_cgp.uses_marshal)
@@ -1338,6 +1342,8 @@ static inline void cg_prog_flags_reset(void) {
 #define g_reads_match_regs        (g_cgp.reads_match_regs)
 #define g_emit_sym_rt             (g_cgp.emit_sym_rt)
 #define g_tu_poly_values          (g_cgp.tu_poly_values)
+#define g_tu_nonflat_poly         (g_cgp.tu_nonflat_poly)
+#define g_tu_flat_float           (g_cgp.tu_flat_float)
 #define g_emit_class_names        (g_cgp.emit_class_names)
 #define g_emit_obj_dispatch       (g_cgp.emit_obj_dispatch)
 #define g_needs_proc_poly_argslot (g_cgp.needs_proc_poly_argslot)
