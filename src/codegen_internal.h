@@ -1316,7 +1316,7 @@ typedef struct {
   unsigned char *pruned_consts, *pruned_const_nodes;
   int pruned_consts_n, pruned_const_nodes_n, pruned_const_any;
   /* MCU (mcu-trim): which small poly renderer the program can take */
-  int tu_nonflat_poly, tu_flat_float;
+  int tu_nonflat_poly, tu_flat_float, tu_poly_exotic, tu_any_float;
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
@@ -1326,6 +1326,8 @@ static inline void cg_prog_flags_reset(void) {
   g_cgp.tu_poly_values = 1;
   g_cgp.tu_nonflat_poly = 1;   /* a poly value other than an Integer, Float or String Array: else SP_TU_FLAT_ARRAYS_ONLY */
   g_cgp.tu_flat_float = 1;     /* a Float Array among them */
+  g_cgp.tu_poly_exotic = 1;    /* a value type past the basic renderer's (SP_TU_POLY_BASIC) */
+  g_cgp.tu_any_float = 1;      /* a Float anywhere (the basic renderer's float arm) */
 }
 #define g_uses_symbols            (g_cgp.uses_symbols)
 #define g_uses_marshal            (g_cgp.uses_marshal)
@@ -1344,6 +1346,8 @@ static inline void cg_prog_flags_reset(void) {
 #define g_tu_poly_values          (g_cgp.tu_poly_values)
 #define g_tu_nonflat_poly         (g_cgp.tu_nonflat_poly)
 #define g_tu_flat_float           (g_cgp.tu_flat_float)
+#define g_tu_poly_exotic          (g_cgp.tu_poly_exotic)
+#define g_tu_any_float            (g_cgp.tu_any_float)
 #define g_emit_class_names        (g_cgp.emit_class_names)
 #define g_emit_obj_dispatch       (g_cgp.emit_obj_dispatch)
 #define g_needs_proc_poly_argslot (g_cgp.needs_proc_poly_argslot)
