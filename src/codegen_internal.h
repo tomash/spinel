@@ -1303,13 +1303,15 @@ typedef struct {
   int gen_obj_hash, gen_obj_to_json, gen_obj_to_h, gen_obj_struct_values;
   int gen_cls_answers, gen_obj_with, gen_obj_hashkey, gen_obj_valeq;
   int re_init_needed;
-  int tu_nonflat_poly, tu_flat_float;   /* MCU: poly hooks beyond flat Integer/Float/String Arrays; a Float Array among them */
+  int tu_nonflat_poly, tu_flat_float;
+  int tu_poly_exotic, tu_any_float;   /* MCU: a value past the basic renderer's (SP_TU_POLY_BASIC); a Float anywhere */   /* MCU: poly hooks beyond flat Integer/Float/String Arrays; a Float Array among them */
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
   memset(&g_cgp, 0, sizeof g_cgp);
   g_cgp.tu_poly_values = 1;
   g_cgp.tu_nonflat_poly = 1; g_cgp.tu_flat_float = 1;
+  g_cgp.tu_poly_exotic = 1; g_cgp.tu_any_float = 1;
 }
 #define g_uses_symbols            (g_cgp.uses_symbols)
 #define g_uses_marshal            (g_cgp.uses_marshal)
@@ -1351,6 +1353,8 @@ static inline void cg_prog_flags_reset(void) {
 #define g_re_init_needed          (g_cgp.re_init_needed)
 #define g_tu_nonflat_poly         (g_cgp.tu_nonflat_poly)
 #define g_tu_flat_float           (g_cgp.tu_flat_float)
+#define g_tu_poly_exotic          (g_cgp.tu_poly_exotic)
+#define g_tu_any_float            (g_cgp.tu_any_float)
 
 /* A sub! / gsub! beside which, or in whose receiver, argument or block, a
    sub of another call may run (sub_bang_reenters): the bang arm names its

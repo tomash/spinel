@@ -1879,6 +1879,19 @@ static inline const char *sp_class_val_display(sp_RbVal v) {
    which answer NULL for any other class */
 extern sp_RbVal (*sp_class_user_to_s_fn)(sp_Class, int *);
 extern sp_RbVal (*sp_class_user_inspect_fn)(sp_Class, int *);
+#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC)
+/* SP_TU_POLY_BASIC (see sp_basic_render below): every call this unit makes to
+   the generic renderers, the header's own included, goes to the basic ones,
+   so lib/sp_poly_cold.c's bank is never named. */
+static const char *sp_basic_inspect(sp_RbVal v);
+static const char *sp_basic_to_s(sp_RbVal v);
+static void sp_basic_puts(sp_RbVal v);
+#define sp_poly_inspect(v) sp_basic_inspect(v)
+#define sp_poly_to_s(v) sp_basic_to_s(v)
+#define sp_poly_puts(v) sp_basic_puts(v)
+static const char *sp_basic_to_s_bytes(sp_RbVal v, size_t *length);
+#define sp_poly_to_s_bytes(v, l) sp_basic_to_s_bytes(v, l)
+#endif
 /* the program's own Array#inspect, for an Array printed boxed (sp_poly_inspect),
    NULL where it has none */
 extern const char *(*sp_array_user_inspect_fn)(sp_RbVal);
@@ -13475,6 +13488,85 @@ SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
   sp_json_aref_fn = sp_flat_aref;
   sp_poly_inspect_fn = sp_flat_inspect;
   sp_poly_to_s_fn = sp_flat_to_s;
+}
+#elif !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC)
+/* Every value the program holds is nil, a boolean, an Integer, a Float, a
+   String, a Symbol, an Array or a Hash (the compiler's SP_TU_POLY_BASIC):
+   inspect and to_s need no builtin class's own renderer, so these answer
+   them in place of sp_poly_inspect / sp_poly_to_s and the bank stays out of
+   the link (~90 KB on a 32-bit MCU). No Float anywhere: no float formatting. */
+static const char *sp_basic_render(sp_RbVal v, int inspect) {
+  switch (v.tag) {
+    case SP_TAG_INT:  return sp_int_to_s(v.v.i);
+#ifndef SP_TU_BASIC_NO_FLOAT
+    case SP_TAG_FLT:  return sp_float_to_s(v.v.f);
+#endif
+    case SP_TAG_BOOL: return v.v.b ? sp_str_frozen_true : sp_str_frozen_false;
+    case SP_TAG_NIL:  return inspect ? SPL("nil") : sp_str_frozen_empty;
+    case SP_TAG_SYM:  return inspect ? sp_sym_inspect((sp_sym)v.v.i) : sp_sym_to_s_frozen((sp_sym)v.v.i);
+    /* a class value (`Hash` in Hash.new): its name, or the class's own
+       inspect / to_s, as sp_poly_inspect / sp_poly_to_s answer */
+    case SP_TAG_CLASS: return inspect ? SP_PP_USER(sp_class_val_user(v, sp_class_user_inspect_fn))
+                                      : sp_class_val_user_bytes(v, sp_class_user_to_s_fn, NULL);
+    case SP_TAG_OBJ:
+      if (v.cls_id == SP_BUILTIN_STRBUF)
+        return inspect ? sp_str_inspect(sp_String_cstr((sp_String *)v.v.p)) : sp_String_cstr((sp_String *)v.v.p);
+      if (sp_json_kind(v)) {   /* an Array or a Hash: to_s is its inspect */
+        if (sp_array_user_inspect_fn && !sp_pp_printing && sp_poly_is_array_kind(v.cls_id)) {
+          const char *r = sp_array_user_inspect_fn(v);
+          if (r) return r;
+        }
+        return v.v.p ? sp_inspect_container(v) : SPL("nil");
+      }
+      break;
+    default: break;
+  }
+  return SPL("#<Object>");
+}
+static const char *sp_basic_inspect(sp_RbVal v) { return sp_basic_render(v, 1); }
+static const char *sp_basic_to_s(sp_RbVal v) { return sp_basic_render(v, 0); }
+static const char *sp_basic_to_s_bytes(sp_RbVal v, size_t *length) {
+  const char *t = sp_basic_render(v, 0);
+  *length = sp_str_byte_len(t);
+  return t;
+}
+SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
+  sp_json_kind_fn = sp_json_kind;
+  sp_json_len_fn = sp_poly_length;
+  sp_json_aref_fn = sp_poly_arr_get;
+  sp_json_hpair_fn = sp_poly_hash_pair;
+  sp_poly_inspect_fn = sp_basic_inspect;
+  sp_poly_to_s_fn = sp_basic_to_s;
+  sp_json_mk_hash_fn = sp_json_new_strhash;
+  sp_json_hash_set_fn = sp_json_strhash_set;
+}
+/* puts of a value, as sp_poly_puts / sp_puts_elems: an Array prints its
+   elements a line each, flattened (a nested empty one writes nothing, a
+   top-level empty one a blank line, one that holds itself "[...]");
+   anything else its to_s */
+static void sp_basic_puts_elems(sp_RbVal a) {
+  sp_int n = sp_poly_length(a);
+  if (sp_poly_recur_seen(SP_POLY_RECUR_PUTS, a.v.p, NULL)) { sp_io_stdout_check_frozen(); puts("[...]"); return; }
+  int pmark = sp_poly_recur_push(SP_POLY_RECUR_PUTS, a.v.p, NULL);
+  for (sp_int i = 0; i < n; i++) {
+    sp_RbVal e = sp_poly_arr_get(a, i);
+    if (e.tag == SP_TAG_OBJ && sp_poly_is_array_kind(e.cls_id) && e.v.p) { sp_basic_puts_elems(e); continue; }
+    const char *t = sp_basic_to_s(e);
+    sp_io_stdout_check_frozen();
+    sp_puts_str_line(t);
+  }
+  sp_poly_recur_pop(pmark);
+}
+static void sp_basic_puts(sp_RbVal v) {
+  if (v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id) && v.v.p) {
+    SP_GC_ROOT_RBVAL(v);
+    if (sp_poly_length(v) == 0) { sp_io_stdout_check_frozen(); putchar('\n'); return; }
+    sp_basic_puts_elems(v);
+    return;
+  }
+  const char *t = sp_basic_to_s(v);
+  sp_io_stdout_check_frozen();
+  sp_puts_str_line(t);
 }
 #elif !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES)
 SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
