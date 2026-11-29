@@ -2164,7 +2164,7 @@ int bigl_shift_text(Compiler *c, int call, char *out, size_t cap) {
   out[o] = 0;
   return 1;
 }
-CgProgFlags g_cgp = { .tu_poly_values = 1 };
+CgProgFlags g_cgp = { .tu_poly_values = 1, .tu_nonflat_poly = 1, .tu_flat_float = 1 };
 CgSubBang g_sub_bang = { .id = -1 };
 /* A value written into a TYPED array's element slot. A value decided at
    run time (poly) goes through the element check, which stores its own kind
