@@ -133,8 +133,8 @@ void sp_alloc_floors_from_env(void) {
   sp_alloc_floor_from_env("SPINEL_GC_THRESHOLD_KB");
   sp_alloc_floor_from_env("SPINEL_GC_THRESHOLD_OBJ_KB");
   { const char *h = getenv("SPINEL_GC_HEADROOM_KB");
-    long v = (h && *h) ? atol(h) : 0;
-    sp_gc_headroom = v > 0 ? (size_t)v * 1024 : 0; }
+    /* unset keeps the build's SP_GC_HEADROOM_KB (0 unless a preset sets it) */
+    if (h && *h) { long v = atol(h); sp_gc_headroom = v > 0 ? (size_t)v * 1024 : 0; } }
   /* Level 2 overrides either floor and the allocator's one-shot check. */
   { const char *st = getenv("SPINEL_GC_STRESS");
     if (st && atoi(st) >= 2) {

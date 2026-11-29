@@ -1008,6 +1008,7 @@ int sp_exc_name_slot(const char *n, const char *const *keys, int stride,
 }
 /* SP_EXC_HIER by name: the walks of rescue and is_a? ask it at every level
    of a chain, so a scan of the whole table each time was most of their cost. */
+#if SP_EXC_NAME_CACHE   /* =0 (small-RAM targets): the scan below, no 256 B index */
 #define SP_EXC_HIER_SLOTS 128   /* a power of two, over twice the rows */
 _Static_assert(SP_EXC_HIER_SLOTS >= 2 * (int)(sizeof SP_EXC_HIER / sizeof SP_EXC_HIER[0]), "raise SP_EXC_HIER_SLOTS");
 static unsigned short sp_exc_hier_slot[SP_EXC_HIER_SLOTS];
@@ -1028,12 +1029,18 @@ static void sp_exc_hier_slot_build(void) {
   }
   SP_ATOMIC_STORE(&sp_exc_hier_slot_state, 2, __ATOMIC_RELEASE);
 }
+#endif
 /* A builtin class's direct superclass by name (SP_EXC_HIER, above). */
 const char *sp_exc_parent_of_name(const char *cls) {
   if (!cls) return NULL;
+#if SP_EXC_NAME_CACHE
   if (SP_ATOMIC_LOAD(&sp_exc_hier_slot_state, __ATOMIC_ACQUIRE) != 2) sp_exc_hier_slot_build();
   int i = sp_exc_name_slot(cls, &SP_EXC_HIER[0][0], 2, sp_exc_hier_slot, SP_EXC_HIER_SLOTS - 1);
   if (i >= 0) return SP_EXC_HIER[i][1];
+#else
+  for (int i = 0; SP_EXC_HIER[i][0]; i++)   /* the first row of a name wins */
+    if (!strcmp(cls, SP_EXC_HIER[i][0])) return SP_EXC_HIER[i][1];
+#endif
   /* Every Errno::* is a SystemCallError, as in CRuby. The names are open --
      sp_file_raise_errno picks one from errno at run time -- so this is a
      prefix rule rather than a table row, and `rescue SystemCallError` catches
