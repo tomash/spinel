@@ -866,7 +866,7 @@ void emit_boxed_text(Compiler *c, TyKind t, const char *expr, Buf *b) {
   }
   /* an object array boxes by reference, stamped with its element class */
   if (ty_is_obj_array(t)) {
-    g_tu_poly_values = 1;
+    { g_tu_poly_values = 1; g_tu_nonflat_poly = 1; }
     RCT(RF_PTR_ARRAY);
     buf_printf(b, "sp_box_ptr_array_k((void *)(%s), %s)", expr, ptr_array_stamp(c, t));
     return;
@@ -880,7 +880,7 @@ void emit_boxed_text(Compiler *c, TyKind t, const char *expr, Buf *b) {
    touches is put back. ty_traits_check.c reads the box_form column off it. */
 int emit_boxed_text_form(Compiler *c, TyKind t) {
   int sv_check = g_repr_check, sv_depth = rc_depth, sv_form = rc_text_form, sv_tmp = g_tmp;
-  int sv_poly_values = g_tu_poly_values;
+  int sv_poly_values = g_tu_poly_values, sv_nonflat = g_tu_nonflat_poly;
   TyKind sv_ty = rc_text_ty;
   g_repr_check = 1; rc_depth = 1;
   Buf b; memset(&b, 0, sizeof b);
@@ -888,7 +888,7 @@ int emit_boxed_text_form(Compiler *c, TyKind t) {
   free(b.p);
   int form = rc_text_form;
   g_repr_check = sv_check; rc_depth = sv_depth; rc_text_form = sv_form; rc_text_ty = sv_ty; g_tmp = sv_tmp;
-  g_tu_poly_values = sv_poly_values;
+  g_tu_poly_values = sv_poly_values; g_tu_nonflat_poly = sv_nonflat;
   return form < 0 ? 0 : form;
 }
 
@@ -3387,7 +3387,7 @@ static void emit_boxed_impl(Compiler *c, int node, Buf *b) {
   /* a nested table or an object array boxes by reference, stamped with what
      its elements are, where it used to be refused (#4486) */
   if (ty_is_ptr_array(t)) {
-    if (ty_is_obj_array(t)) g_tu_poly_values = 1;
+    if (ty_is_obj_array(t)) { g_tu_poly_values = 1; g_tu_nonflat_poly = 1; }
     buf_puts(b, "sp_box_ptr_array_k((void *)("); emit_expr(c, node, b);
     buf_printf(b, "), %s)", ptr_array_stamp(c, t));
     RC(RF_PTR_ARRAY, RW_NONE);
@@ -16369,7 +16369,7 @@ static int emit_marshal_class_row(Compiler *c, int i, MarRows *R, Buf *b) {
 }
 /* The generic dumper and loader, over the rows */
 static void emit_marshal_generic(Compiler *c, int nn, int nanon, int any_anon, int any_rank, int any_oarr, Buf *b) {
-  if (any_oarr) g_tu_poly_values = 1;
+  if (any_oarr) { g_tu_poly_values = 1; g_tu_nonflat_poly = 1; }
   const char *anon_load = g_uses_threads ? "SP_ATOMIC_LOAD(d->anon, __ATOMIC_ACQUIRE)" : "(*d->anon)";
   /* an Array of objects (obj 3) boxes and loads stamped with its element
      class (ptr_array_stamp); with none, the walk does not link either */
@@ -21748,8 +21748,11 @@ static void scan_prologue_features(Compiler *c) {
       g_emit_class_names = 1;
   g_emit_obj_dispatch = program_has_obj_arm(c);
   {
-    int polyish = 0, has_class = 0;
-#define SP_TT(t) do { TyKind _t = (t);       if (value_needs_poly_hooks(_t)) polyish = 1;       else if (_t == TY_SYMBOL) g_emit_sym_rt = 1;       else if (_t == TY_CLASS) has_class = 1; } while (0)
+    int polyish = 0, has_class = 0, nonflat = 0, flat_flt = 0;
+    /* A flat Integer, Float or String Array still needs the hooks (its
+       inspect walks them), but only small ones: SP_TU_FLAT_ARRAYS_ONLY
+       installs those instead of the whole render bank (~100 KB on an MCU). */
+#define SP_TT(t) do { TyKind _t = (t);       if (value_needs_poly_hooks(_t)) { polyish = 1; if (_t == TY_FLOAT_ARRAY) flat_flt = 1; else if (_t != TY_INT_ARRAY && _t != TY_STR_ARRAY) nonflat = 1; }       else if (_t == TY_SYMBOL) g_emit_sym_rt = 1;       else if (_t == TY_CLASS) has_class = 1; } while (0)
     /* a def's Symbol where nothing uses it is no value of the program's
        (an_phase_pre_fixpoint leaves its name out of the table too) */
     const int *par = comp_parent_map(c);
@@ -21811,9 +21814,14 @@ static void scan_prologue_features(Compiler *c) {
        (`class A < Array; end; p A.new([1])`), though its slots are typed as
        the class */
     for (int k = 0; k < c->nclasses && !polyish; k++)
-      if (comp_ary_root(c, k) >= 0 && !comp_ary_is_str(c, k) && !comp_ary_is_time(c, k)) polyish = 1;
+      if (comp_ary_root(c, k) >= 0 && !comp_ary_is_str(c, k) && !comp_ary_is_time(c, k)) polyish = nonflat = 1;
+    /* a String Array subclass is still a class the renderers name */
+    for (int k = 0; k < c->nclasses && !nonflat; k++)
+      if (comp_ary_root(c, k) >= 0) nonflat = 1;
 #undef SP_TT
     g_tu_poly_values = polyish;
+    g_tu_nonflat_poly = nonflat;
+    g_tu_flat_float = flat_flt;
     if (polyish) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
     if (has_class) g_emit_class_names = 1;
     /* The two banks reference each other through the header's render helpers
@@ -26712,6 +26720,9 @@ char *codegen_program(const NodeTable *nt) {
     free(fz.p); }
   if (g_emit_sym_rt && !g_tu_poly_values)
     buf_insert_at(&b, no_poly_at, "#define SP_TU_NO_POLY_VALUES 1\n");
+  else if (g_tu_poly_values && !g_tu_nonflat_poly)
+    buf_insert_at(&b, no_poly_at, g_tu_flat_float ? "#define SP_TU_FLAT_ARRAYS_ONLY 1\n"
+                                                   : "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_NO_FLOAT 1\n");
   if (g_debug) bt_block_table(&b);
   if (g_line_map) line_map_reanchor(&b);
   free(g_procs.p); free(g_proc_protos.p);

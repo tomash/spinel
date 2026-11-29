@@ -1303,11 +1303,13 @@ typedef struct {
   int gen_obj_hash, gen_obj_to_json, gen_obj_to_h, gen_obj_struct_values;
   int gen_cls_answers, gen_obj_with, gen_obj_hashkey, gen_obj_valeq;
   int re_init_needed;
+  int tu_nonflat_poly, tu_flat_float;   /* MCU: poly hooks beyond flat Integer/Float/String Arrays; a Float Array among them */
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
   memset(&g_cgp, 0, sizeof g_cgp);
   g_cgp.tu_poly_values = 1;
+  g_cgp.tu_nonflat_poly = 1; g_cgp.tu_flat_float = 1;
 }
 #define g_uses_symbols            (g_cgp.uses_symbols)
 #define g_uses_marshal            (g_cgp.uses_marshal)
@@ -1347,6 +1349,8 @@ static inline void cg_prog_flags_reset(void) {
 #define g_gen_obj_hashkey         (g_cgp.gen_obj_hashkey)
 #define g_gen_obj_valeq           (g_cgp.gen_obj_valeq)
 #define g_re_init_needed          (g_cgp.re_init_needed)
+#define g_tu_nonflat_poly         (g_cgp.tu_nonflat_poly)
+#define g_tu_flat_float           (g_cgp.tu_flat_float)
 
 /* A sub! / gsub! beside which, or in whose receiver, argument or block, a
    sub of another call may run (sub_bang_reenters): the bang arm names its
