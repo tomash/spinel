@@ -133,8 +133,8 @@ void sp_alloc_floors_from_env(void) {
   sp_alloc_floor_from_env("SPINEL_GC_THRESHOLD_KB");
   sp_alloc_floor_from_env("SPINEL_GC_THRESHOLD_OBJ_KB");
   { const char *h = getenv("SPINEL_GC_HEADROOM_KB");
-    long v = (h && *h) ? atol(h) : 0;
-    sp_gc_headroom = v > 0 ? (size_t)v * 1024 : 0; }
+    /* unset keeps the build's SP_GC_HEADROOM_KB (0 unless a preset sets it) */
+    if (h && *h) { long v = atol(h); sp_gc_headroom = v > 0 ? (size_t)v * 1024 : 0; } }
   /* Level 2 overrides either floor and the allocator's one-shot check. */
   { const char *st = getenv("SPINEL_GC_STRESS");
     if (st && atoi(st) >= 2) {
@@ -316,8 +316,14 @@ void sp_gc_retune_object(size_t before) {
      survivors plus at most that much. Counted from the survivors on a sweep
      that freed little too: counted from the bytes before it, each such sweep
      would add the headroom again, until a quarter of the heap was garbage. */
-  if (sp_gc_headroom && live > sp_gc_headroom)
-    next = live + (sp_gc_headroom < (size_t)-1 - live ? sp_gc_headroom : (size_t)-1 - live);
+  /* An upper bound whatever the live set: under it, a sweep that freed
+     little would still double the bytes before it, and on a fixed heap of
+     tens of KB that is the whole heap (a malloc for a table, which does not
+     collect, then fails first). */
+  if (sp_gc_headroom) {
+    size_t cap = live + (sp_gc_headroom < (size_t)-1 - live ? sp_gc_headroom : (size_t)-1 - live);
+    if (next > cap) next = cap;
+  }
   sp_gc_threshold = next < sp_gc_threshold_init ? sp_gc_threshold_init : next;
 }
 /* The collector the allocation triggers call. A program built with

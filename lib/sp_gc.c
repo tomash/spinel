@@ -175,7 +175,13 @@ static int sp_gc_full_interval = SP_GC_FULL_INTERVAL;
    postponing (#4076). A heap that really is live never trips this, because old
    stays where the last sweep left it. */
 size_t sp_gc_old_live = 0;   /* what the last full found live in the old generation */
-#define SP_GC_OLD_GROWTH_SLACK (4u * 1024u * 1024u)
+/* SP_GC_OLD_GROWTH_SLACK_KB: a heap of tens of KB (MCU presets) never grows
+   4 MB, so without a smaller slack its promoted garbage waited for the
+   adaptive interval while table mallocs, which do not collect, failed. */
+#ifndef SP_GC_OLD_GROWTH_SLACK_KB
+#define SP_GC_OLD_GROWTH_SLACK_KB 4096
+#endif
+#define SP_GC_OLD_GROWTH_SLACK ((size_t)SP_GC_OLD_GROWTH_SLACK_KB * 1024u)
 /* Promoted garbage the default cadence may carry before the reading below
    takes the cadence under the default: the same slack, by the same reasoning,
    that an old generation is allowed past what is live in it. */
