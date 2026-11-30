@@ -12401,6 +12401,89 @@ static inline sp_RbVal sp_json_walk_options(void *w) {
   if (esc & 2) sp_SymPolyHash_set(h, sp_json_sym_intern_fn("script_safe"), sp_box_bool(TRUE));
   return sp_box_obj(h, SP_BUILTIN_SYM_POLY_HASH);
 }
+/* ---- SP_INSPECT_FLAT_MINI: a small inspect for Integer and String Arrays ----
+   Opt-in, for small-flash targets (presets/tiny.defs in spinel-mote turns it
+   on). Array#inspect / #to_s / "#{a}" / p on an Integer or String Array is
+   written directly into one allocation instead of boxing the Array and
+   walking it through sp_inspect_container and the render hooks, which keeps
+   the container walker, the String builder and sp_str_inspect out of the
+   link (about 5 KB on rv32imac).
+   Differences from the full renderer, in String elements only:
+   - bytes 0x80 and above are written as they are: no \u escape for an
+     unassigned or invalid codepoint, no \x for an invalid UTF-8 byte
+     (CRuby escapes both);
+   - escaped: \" \\ \n \t \r \e \a \b \f \v, "#" before "{", "$" or "@",
+     other control characters and DEL as \u00XX, uppercase (as CRuby does).
+   Integer elements (nil included) print exactly as CRuby prints them.
+   Float Arrays keep the full renderer (float formatting allocates per
+   element; a Float Array on a small MCU is rare). */
+#ifdef SP_INSPECT_FLAT_MINI
+static const char *sp_mini_IntArray_inspect(sp_IntArray *a) {
+  if (!a) return "nil";
+  SP_GC_ROOT(a);
+  sp_int n = a->len;
+  /* "[" "]", and per element at most 20 digits and a sign, plus ", " */
+  char *s = sp_str_alloc_raw(2 + (size_t)n * 23 + 1), *p = s;
+  *p++ = '[';
+  for (sp_int i = 0; i < n; i++) {
+    if (i) { *p++ = ','; *p++ = ' '; }
+    if (sp_IntArray_elem_nil(a, i)) { memcpy(p, "nil", 3); p += 3; }
+    else p = sp_w_int_plain(p, a->data[a->start + i]);
+  }
+  *p++ = ']'; *p = 0;
+  sp_str_set_len(s, (size_t)(p - s));
+  return s;
+}
+/* one String's inspect body (no quotes) into p, or its length when p is NULL */
+static size_t sp_mini_str_esc(const char *t, size_t len, char *p) {
+  size_t n = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char ch = (unsigned char)t[i];
+    const char *e = NULL; char u[7];
+    switch (ch) {
+      case '"': e = "\\\""; break;   case '\\': e = "\\\\"; break;
+      case '\n': e = "\\n"; break;   case '\t': e = "\\t"; break;
+      case '\r': e = "\\r"; break;   case 27: e = "\\e"; break;
+      case 7: e = "\\a"; break;      case 8: e = "\\b"; break;
+      case 12: e = "\\f"; break;     case 11: e = "\\v"; break;
+      case '#': if (i + 1 < len && (t[i + 1] == '{' || t[i + 1] == '$' || t[i + 1] == '@')) e = "\\#"; break;
+      default:
+        if (ch < 0x20 || ch == 0x7f) { static const char hx[] = "0123456789ABCDEF";
+          u[0] = '\\'; u[1] = 'u'; u[2] = '0'; u[3] = '0'; u[4] = hx[ch >> 4]; u[5] = hx[ch & 15]; u[6] = 0; e = u; }
+        break;
+    }
+    if (e) { size_t el = strlen(e); if (p) { memcpy(p + n, e, el); } n += el; }
+    else { if (p) p[n] = (char)ch; n++; }
+  }
+  return n;
+}
+static const char *sp_mini_StrArray_inspect(sp_StrArray *a) {
+  if (!a) return "nil";
+  SP_GC_ROOT(a);
+  sp_int n = a->len;
+  size_t cap = 2;
+  for (sp_int i = 0; i < n; i++) {
+    const char *t = sp_StrArray_get(a, i);
+    cap += (i ? 2 : 0) + (t ? 2 + sp_mini_str_esc(t, sp_str_byte_len(t), NULL) : 3);
+  }
+  char *s = sp_str_alloc_raw(cap + 1), *p = s;   /* the elements are the Array's, which is rooted */
+  *p++ = '[';
+  for (sp_int i = 0; i < n; i++) {
+    const char *t = sp_StrArray_get(a, i);
+    if (i) { *p++ = ','; *p++ = ' '; }
+    if (!t) { memcpy(p, "nil", 3); p += 3; continue; }
+    *p++ = '"';
+    p += sp_mini_str_esc(t, sp_str_byte_len(t), p);
+    *p++ = '"';
+  }
+  *p++ = ']'; *p = 0;
+  sp_str_set_len(s, (size_t)(p - s));
+  return s;
+}
+#define sp_IntArray_inspect(a) sp_mini_IntArray_inspect(a)
+#define sp_StrArray_inspect(a) sp_mini_StrArray_inspect(a)
+#endif /* SP_INSPECT_FLAT_MINI */
+
 /* A program with no poly, Array or Hash type anywhere (SP_TU_NO_POLY_RENDER,
    or SP_TU_NO_POLY_VALUES where it has classes or Symbols) holds no value
    for these hooks to walk or render, and JSON.parse and Marshal.load, which
@@ -12412,7 +12495,11 @@ static inline sp_RbVal sp_json_walk_options(void *w) {
 #if !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_FLAT_ARRAYS_ONLY)
 /* SP_TU_FLAT_UNBOXED: the unit never boxes or inspects a flat Array, so
    nothing would reach these hooks: none. */
-#ifndef SP_TU_FLAT_UNBOXED
+#if !defined(SP_TU_FLAT_UNBOXED) && \
+    !(defined(SP_INSPECT_FLAT_MINI) && defined(SP_TU_FLAT_INSPECT_ONLY) && defined(SP_TU_FLAT_NO_FLOAT))
+/* (SP_TU_FLAT_INSPECT_ONLY: the unit's only flat-Array traffic is typed
+   inspects, which SP_INSPECT_FLAT_MINI writes without boxing; with no Float
+   Array, whose inspect still boxes, nothing reaches the hooks either.) */
 /* The only containers the program has are Integer, Float and String Arrays
    (the compiler's SP_TU_FLAT_ARRAYS_ONLY), so the hooks walk and render
    those and their elements and nothing else: sp_poly_inspect / sp_poly_to_s
@@ -12466,7 +12553,15 @@ static const char *sp_flat_render(sp_RbVal v, int inspect) {
           const char *r = sp_array_user_inspect_fn(v);
           if (r) return r;
         }
+#ifdef SP_INSPECT_FLAT_MINI
+        if (v.v.p && v.cls_id == SP_BUILTIN_INT_ARRAY) return sp_mini_IntArray_inspect((sp_IntArray *)v.v.p);
+        if (v.v.p && v.cls_id == SP_BUILTIN_STR_ARRAY) return sp_mini_StrArray_inspect((sp_StrArray *)v.v.p);
+#endif
+#if defined(SP_INSPECT_FLAT_MINI) && defined(SP_TU_FLAT_NO_FLOAT)
+        return SPL("nil");   /* (no other flat kind exists in this unit) */
+#else
         return v.v.p ? sp_inspect_container(v) : SPL("nil");
+#endif
       }
       break;
     default: break;

@@ -29818,13 +29818,18 @@ char *codegen_program(const NodeTable *nt) {
        through these hooks, but sum / [] / each / join do not. Without
        either, the flat hooks would install a renderer nothing reaches
        (SP_TU_FLAT_UNBOXED: ~6 KB on an MCU). */
-    int boxed = b.p && (strstr(b.p, "SP_BUILTIN_INT_ARRAY") || strstr(b.p, "SP_BUILTIN_STR_ARRAY") ||
-                        strstr(b.p, "SP_BUILTIN_FLT_ARRAY") || strstr(b.p, "Array_inspect") ||
-                        strstr(b.p, "sp_inspect_container"));
-    buf_insert_at(&b, no_poly_at, g_tu_flat_float ? (boxed ? "#define SP_TU_FLAT_ARRAYS_ONLY 1\n"
-                                                           : "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_UNBOXED 1\n")
-                                                   : (boxed ? "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_NO_FLOAT 1\n"
-                                                           : "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_NO_FLOAT 1\n#define SP_TU_FLAT_UNBOXED 1\n"));
+    int named = b.p && (strstr(b.p, "SP_BUILTIN_INT_ARRAY") || strstr(b.p, "SP_BUILTIN_STR_ARRAY") ||
+                        strstr(b.p, "SP_BUILTIN_FLT_ARRAY") || strstr(b.p, "sp_inspect_container"));
+    int inspects = b.p && strstr(b.p, "Array_inspect");
+    Buf d; memset(&d, 0, sizeof d);
+    buf_puts(&d, "#define SP_TU_FLAT_ARRAYS_ONLY 1\n");
+    if (!g_tu_flat_float) buf_puts(&d, "#define SP_TU_FLAT_NO_FLOAT 1\n");
+    if (!named && !inspects) buf_puts(&d, "#define SP_TU_FLAT_UNBOXED 1\n");
+    /* only typed inspects (sp_IntArray_inspect, ...): with the header's
+       SP_INSPECT_FLAT_MINI those box nothing either */
+    else if (!named) buf_puts(&d, "#define SP_TU_FLAT_INSPECT_ONLY 1\n");
+    buf_insert_at(&b, no_poly_at, d.p);
+    free(d.p);
   }
   /* every value the program holds is nil, a boolean, an Integer, a Float, a
      String, a Symbol, an Array or a Hash: the basic renderer (lib/spinel_rt.h,
