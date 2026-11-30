@@ -1932,8 +1932,13 @@ static inline const char *sp_class_val_display(sp_RbVal v) {
    which answer NULL for any other class */
 extern sp_RbVal (*sp_class_user_to_s_fn)(sp_Class, int *);
 extern sp_RbVal (*sp_class_user_inspect_fn)(sp_Class, int *);
-#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC)
-/* SP_TU_POLY_BASIC (see sp_basic_render below): every call this unit makes to
+#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC) && defined(SP_POLY_BASIC)
+/* SP_TU_POLY_BASIC (see sp_basic_render below), taken only where the build
+   opts in with -DSP_POLY_BASIC (an MCU preset): the compiler's scan sees the
+   types of the program's nodes, and a value the runtime makes on its own --
+   a Rational from 2 ** -2, a Complex from Math.sqrt, a Bignum from an
+   overflow under promote, a Range of Symbols kept only boxed -- renders as
+   "#<Object>". Every call this unit makes to
    the generic renderers, the header's own included, goes to the basic ones,
    so lib/sp_poly_cold.c's bank is never named. */
 static const char *sp_basic_inspect(sp_RbVal v);
@@ -12405,7 +12410,7 @@ SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
   sp_poly_inspect_fn = sp_flat_inspect;
   sp_poly_to_s_fn = sp_flat_to_s;
 }
-#elif !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC)
+#elif !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC) && defined(SP_POLY_BASIC)
 /* Every value the program holds is nil, a boolean, an Integer, a Float, a
    String, a Symbol, an Array or a Hash (the compiler's SP_TU_POLY_BASIC):
    inspect and to_s need no builtin class's own renderer, so these answer
@@ -12422,11 +12427,13 @@ static const char *sp_basic_render(sp_RbVal v, int inspect) {
     case SP_TAG_SYM:  return inspect ? sp_sym_inspect((sp_sym)v.v.i) : sp_sym_to_s_frozen((sp_sym)v.v.i);
     /* a class value (`Hash` in Hash.new): its name, or the class's own
        inspect / to_s, as sp_poly_inspect / sp_poly_to_s answer */
+    case SP_TAG_ENCODING: return inspect ? sp_encoding_inspect_name(v.v.s ? v.v.s : "") : (v.v.s ? v.v.s : sp_str_empty);
     case SP_TAG_CLASS: return inspect ? SP_PP_USER(sp_class_val_user(v, sp_class_user_inspect_fn))
                                       : sp_class_val_user_bytes(v, sp_class_user_to_s_fn, NULL);
     case SP_TAG_OBJ:
       if (v.cls_id == SP_BUILTIN_STRBUF)
         return inspect ? sp_str_inspect(sp_String_cstr((sp_String *)v.v.p)) : sp_String_cstr((sp_String *)v.v.p);
+      if (v.cls_id == SP_BUILTIN_OBJECT && v.v.p && v.v.p == sp_main_obj) return SPL("main");
       if (sp_json_kind(v)) {   /* an Array or a Hash: to_s is its inspect */
         if (sp_array_user_inspect_fn && !sp_pp_printing && sp_poly_is_array_kind(v.cls_id)) {
           const char *r = sp_array_user_inspect_fn(v);
