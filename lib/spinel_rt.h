@@ -12391,6 +12391,9 @@ static inline sp_RbVal sp_json_walk_options(void *w) {
    alone keep no symbol runtime or class-name table, and these hooks use
    neither.) */
 #if !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_FLAT_ARRAYS_ONLY)
+/* SP_TU_FLAT_UNBOXED: the unit never boxes or inspects a flat Array, so
+   nothing would reach these hooks: none. */
+#ifndef SP_TU_FLAT_UNBOXED
 /* The only containers the program has are Integer, Float and String Arrays
    (the compiler's SP_TU_FLAT_ARRAYS_ONLY), so the hooks walk and render
    those and their elements and nothing else: sp_poly_inspect / sp_poly_to_s
@@ -12460,6 +12463,7 @@ SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
   sp_poly_inspect_fn = sp_flat_inspect;
   sp_poly_to_s_fn = sp_flat_to_s;
 }
+#endif /* SP_TU_FLAT_UNBOXED */
 #elif !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_POLY_BASIC) && defined(SP_POLY_BASIC)
 /* Every value the program holds is nil, a boolean, an Integer, a Float, a
    String, a Symbol, an Array or a Hash (the compiler's SP_TU_POLY_BASIC):
