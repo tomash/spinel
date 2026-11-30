@@ -13424,7 +13424,10 @@ static inline const char *sp_json_generate_options(sp_RbVal v, sp_RbVal options,
    for these hooks to walk or render, and JSON.parse and Marshal.load, which
    build them, answer a poly value; it installs none of them, so the walkers
    and renderers stay out of the link. */
-#if !defined(SP_TU_NO_POLY_RENDER) && !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_FLAT_ARRAYS_ONLY)
+/* (SP_TU_FLAT_ARRAYS_ONLY may come with SP_TU_NO_POLY_RENDER: flat Arrays
+   alone keep no symbol runtime or class-name table, and these hooks use
+   neither.) */
+#if !defined(SP_TU_NO_POLY_VALUES) && defined(SP_TU_FLAT_ARRAYS_ONLY)
 /* The only containers the program has are Integer, Float and String Arrays
    (the compiler's SP_TU_FLAT_ARRAYS_ONLY), so the hooks walk and render
    those and their elements and nothing else: sp_poly_inspect / sp_poly_to_s

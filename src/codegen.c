@@ -21842,7 +21842,11 @@ static void scan_prologue_features(Compiler *c) {
     if (c->nclasses > 0) exotic = 1;
     g_tu_poly_exotic = exotic;
     g_tu_any_float = any_flt;
-    if (polyish) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
+    /* Flat Arrays alone (Integer, Float, String) render through the header's
+       SP_TU_FLAT_ARRAYS_ONLY hooks, which name no Symbol and no class: they
+       keep neither bank. (An object Array boxed later in emission implies an
+       instantiated class, which turned the banks on above.) */
+    if (polyish && nonflat) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
     if (has_class) g_emit_class_names = 1;
     /* The two banks reference each other through the header's render helpers
        (sp_poly_inspect renders both symbols and class names), so they are
