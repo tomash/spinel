@@ -27114,9 +27114,21 @@ char *codegen_program(const NodeTable *nt) {
   }
   if (g_emit_sym_rt && !g_tu_poly_values)
     buf_insert_at(&b, no_poly_at, "#define SP_TU_NO_POLY_VALUES 1\n");
-  else if (g_tu_poly_values && !g_tu_nonflat_poly)
-    buf_insert_at(&b, no_poly_at, g_tu_flat_float ? "#define SP_TU_FLAT_ARRAYS_ONLY 1\n"
-                                                   : "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_NO_FLOAT 1\n");
+  else if (g_tu_poly_values && !g_tu_nonflat_poly) {
+    /* No flat Array is boxed or classified at run time when the unit never
+       names one's builtin class id and never inspects one: the typed
+       inspects (sp_IntArray_inspect, ...) box in the archive and walk
+       through these hooks, but sum / [] / each / join do not. Without
+       either, the flat hooks would install a renderer nothing reaches
+       (SP_TU_FLAT_UNBOXED: ~6 KB on an MCU). */
+    int boxed = b.p && (strstr(b.p, "SP_BUILTIN_INT_ARRAY") || strstr(b.p, "SP_BUILTIN_STR_ARRAY") ||
+                        strstr(b.p, "SP_BUILTIN_FLT_ARRAY") || strstr(b.p, "Array_inspect") ||
+                        strstr(b.p, "sp_inspect_container"));
+    buf_insert_at(&b, no_poly_at, g_tu_flat_float ? (boxed ? "#define SP_TU_FLAT_ARRAYS_ONLY 1\n"
+                                                           : "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_UNBOXED 1\n")
+                                                   : (boxed ? "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_NO_FLOAT 1\n"
+                                                           : "#define SP_TU_FLAT_ARRAYS_ONLY 1\n#define SP_TU_FLAT_NO_FLOAT 1\n#define SP_TU_FLAT_UNBOXED 1\n"));
+  }
   /* every value the program holds is nil, a boolean, an Integer, a Float, a
      String, a Symbol, an Array or a Hash: the basic renderer (lib/spinel_rt.h,
      SP_TU_POLY_BASIC) answers inspect / to_s in place of the whole bank */
