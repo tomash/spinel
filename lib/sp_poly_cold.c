@@ -4116,9 +4116,13 @@ SP_COLD void sp_raise_frozen_obj(sp_RbVal v, const char *what) {
   SP_GC_ROOT_RBVAL(v);
   what = sp_frozen_what(v, what);
   SP_GC_ROOT_STR(what);
-  const char *ins = sp_poly_inspect(v);
+  /* through the program's hook, as sp_raise_frozen_array_rv: every program
+     that holds a Hash installs one (sp_poly_inspect, or a smaller renderer
+     under SP_POLY_BASIC), and naming sp_poly_inspect here kept its whole
+     bank in the link of a program that had replaced it */
+  const char *ins = sp_poly_inspect_fn ? sp_poly_inspect_fn(v) : NULL;
   SP_GC_ROOT_STR(ins);
-  const char *msg = sp_str_concat3(what, (&("\xff" ": ")[1]), ins);
+  const char *msg = ins ? sp_str_concat3(what, (&("\xff" ": ")[1]), ins) : what;
   SP_GC_ROOT_STR(msg);
   sp_exc_stage_recv(v);   /* FrozenError#receiver = the frozen object (#3119) */
   sp_raise_cls("FrozenError", msg);
