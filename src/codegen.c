@@ -21866,9 +21866,10 @@ static void scan_prologue_features(Compiler *c) {
     g_tu_poly_values = polyish;
     g_tu_nonflat_poly = nonflat;
     g_tu_flat_float = flat_flt;
-    /* an Array subclass is a class the renderers name: not basic */
-    for (int k = 0; k < c->nclasses && !exotic; k++)
-      if (comp_ary_root(c, k) >= 0) exotic = 1;
+    /* a class of the program's (a Struct, a Data, a Class.new or a plain
+       one) makes instances a boxed slot may hold under a class value's
+       `.new`, which the scan above does not see: not basic */
+    if (c->nclasses > 0) exotic = 1;
     g_tu_poly_exotic = exotic;
     g_tu_any_float = any_flt;
     if (polyish) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
