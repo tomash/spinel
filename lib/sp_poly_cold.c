@@ -3178,97 +3178,18 @@ const char *sp_PolyArray_join(sp_PolyArray *a, const char *sep) {
   return r;
 }
 
-sp_int sp_rbval_hash_key(sp_RbVal v) {
-  switch (v.tag) {
-    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
-      return (sp_int)v.v.i;
-    case SP_TAG_BIGINT:
-      return (sp_int)sp_bigint_to_int((sp_Bigint *)v.v.p);
-    case SP_TAG_ENCODING:
-      return v.v.s ? (sp_int)sp_str_hash(v.v.s) : 0;
-    /* A Class value keys by NAME, the way `==` on two of them compares: a
-       class box carries either a cls_id or a name, so hashing the box itself
-       made `h[Integer] = 1; h[Integer] = 2` two entries (and `group_by(&:class)`
-       one bucket per element). */
-    case SP_TAG_CLASS: {
-      const char *cn = sp_class_val_name(v);
-      return cn ? (sp_int)sp_str_hash(cn) : 0;
-    }
-    /* -0.0 and 0.0 are eql?, so they must hash alike: normalize the sign of
-       zero away before hashing the bits (#3651). */
-    case SP_TAG_FLT: { double f = v.v.f == 0.0 ? 0.0 : v.v.f;
-                       uint64_t b; memcpy(&b, &f, sizeof(b)); return (sp_int)b; }
-    case SP_TAG_OBJ:
+/* The Hash-key arms past the basic values (Bignum, Regexp, Proc, Method,
+   Rational, Time, the Ranges, Complex, OpenStruct, the program's objects),
+   reached through these pointers so that a program which installs a smaller
+   renderer (SP_POLY_BASIC) does not link the numeric tower for its keys. */
+sp_int (*sp_hash_key_x_fn)(sp_RbVal) = NULL;
+sp_bool (*sp_eql_key_x_fn)(sp_RbVal, sp_RbVal) = NULL;
+sp_int sp_rbval_hash_key_x(sp_RbVal v) {
+  if (v.tag == SP_TAG_BIGINT) return (sp_int)sp_bigint_to_int((sp_Bigint *)v.v.p);
+  if (v.tag != SP_TAG_OBJ) return 0;
       /* a Range of Times is eql? to another with the same ends */
       if (v.cls_id == SP_BUILTIN_TIME_RANGE && v.v.p) return sp_trange_hash((sp_TimeRange *)v.v.p);
       if (v.cls_id == SP_BUILTIN_OBJ_RANGE && v.v.p) return sp_orange_hash((sp_ObjRange *)v.v.p);
-      /* A shared-string handle is `==` to the immediate string with the same
-         bytes, so it has to hash alike or a Hash keyed by one misses the
-         other -- the same rule as the array kinds just below (#4279). Its
-         bytes straight from the handle, which is what sp_poly_to_s answers
-         for one, without the renderer's dispatch; and naming the renderer
-         here kept all of it in the link of a program that keys a Hash by an
-         untyped value, where the runtime is built -ffunction-sections. */
-      if (sp_poly_is_strbuf(v)) { const char *hs = sp_String_cstr_nil((sp_String *)v.v.p);
-                                  return hs ? (sp_int)sp_str_hash(hs) : 0; }
-      /* Arrays hash by value across storage kinds: an IntArray [0, 0] and a
-         PolyArray [0, 0] (e.g. one built by Array#product) are `==` and must
-         hash alike to collide in a Hash, so hash each element through
-         sp_rbval_hash_key rather than the raw IntArray words (#2911). */
-      if (sp_poly_is_array_kind(v.cls_id)) {
-        /* unsigned accumulator: the rolling h*31+x is meant to wrap, but on a
-           signed type that is UB rather than wraparound -- and this is a
-           static shared between the archive and every generated TU, so
-           two copies compiled under different flags could disagree and a Hash
-           lookup would silently miss. Same rule as the Rational key below. */
-        sp_int n = sp_poly_length(v);
-        /* A container reached from inside itself contributes a fixed value and
-           stops, the way CRuby's rb_exec_recursive_outer answers. It replaces a
-           depth counter that gave up on the WHOLE walk once it was 24 deep, so
-           `a << a` hashed like [] at every level. */
-        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
-        /* Seeded with the length (CRuby's rb_hash_start(len)) rather than 0:
-           from 0 the rolling h*31+x gave [], [0] and [nil] one hash, and it is
-           the length that keeps `a << a` apart from []. The salt is CRuby's
-           per-type seed: without one an empty Array and an empty Hash both
-           start (and end) at 0 and hash alike. Both array kinds take the SAME
-           salt, so an IntArray [0, 0] still collides with the PolyArray the
-           same numbers were rebuilt as. */
-        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_ARRAY;
-        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
-        /* a typed array's elements hold nothing, so they hash as plain keys */
-        int flat = v.cls_id == SP_BUILTIN_INT_ARRAY || v.cls_id == SP_BUILTIN_FLT_ARRAY ||
-                   v.cls_id == SP_BUILTIN_STR_ARRAY || v.cls_id == SP_BUILTIN_SYM_ARRAY;
-        if (flat)
-          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_key(sp_poly_arr_get(v, i));
-        else
-          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_member(sp_poly_arr_get(v, i));
-        sp_poly_recur_pop(mark);
-        return (sp_int)h;
-      }
-      if (sp_poly_is_hash_kind(v.cls_id)) {
-        /* Hashes hash by content, and Hash#hash does not depend on insertion
-           order, so the per-entry terms are combined with a commutative
-           operation: two `==` hashes must agree, whatever order they were
-           built in. Unsigned for the same reason the array accumulator is. */
-        sp_int n = sp_poly_length(v);
-        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
-        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_HASH;  /* length + salt, as the array above */
-        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
-        for (sp_int i = 0; i < n; i++) {
-          sp_RbVal k, val;
-          sp_poly_hash_pair(v, i, &k, &val);
-          /* Mix each pair before combining: the combination has to be
-             commutative (Hash#hash ignores insertion order), and a plain
-             xor-then-sum let {a: 2, b: 2} and {a: 7, b: 7} collide. */
-          uint64_t t = ((uint64_t)sp_rbval_hash_member(k) * 0x9E3779B97F4A7C15ULL) +
-                       (uint64_t)sp_rbval_hash_member(val);
-          t ^= t >> 33; t *= 0xff51afd7ed558ccdULL; t ^= t >> 33;
-          h += t;
-        }
-        sp_poly_recur_pop(mark);
-        return (sp_int)h;
-      }
       /* two patterns with the same source are one Hash key, whichever way each
          was built (a literal or Regexp.new) (#3681) */
       if (v.cls_id == SP_BUILTIN_REGEX)
@@ -3382,38 +3303,10 @@ sp_int sp_rbval_hash_key(sp_RbVal v) {
         return oh;
       }
       return (sp_int)((uintptr_t)v.v.p);
-  }
-  return 0;
 }
-
-sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
-  if (sp_rbval_is_string(a) || sp_rbval_is_string(b)) {
-    const char *x = sp_rbval_string_bytes(a), *y = sp_rbval_string_bytes(b);
-    return x == y || (x && y && sp_str_cmp_bytes(x, y) == 0);
-  }
-  if (a.tag != b.tag) return FALSE;
-  switch (a.tag) {
-    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
-      return a.v.i == b.v.i;
-    case SP_TAG_BIGINT:
-      return sp_bigint_cmp((sp_Bigint *)a.v.p, (sp_Bigint *)b.v.p) == 0;
-    case SP_TAG_ENCODING:
-      if (a.v.s == b.v.s) return TRUE;
-      if (!a.v.s || !b.v.s) return FALSE;
-      return strcmp(a.v.s, b.v.s) == 0;
-    case SP_TAG_CLASS: {   /* by name, paired with the name-based hash above */
-      /* (the first name rooted while the second is built: sp_poly_eq_slow) */
-      const char *an = sp_class_val_name(a); SP_GC_ROOT_STR(an);
-      const char *bn = sp_class_val_name(b);
-      return (an && bn) ? strcmp(an, bn) == 0 : an == bn;
-    }
-    case SP_TAG_FLT:
-      /* a NaN is not == to itself, but CRuby's container lookups fall back on
-         identity, so the very same NaN is still found by its own key (#3650) */
-      if (a.v.f != a.v.f && b.v.f != b.v.f)
-        return memcmp(&a.v.f, &b.v.f, sizeof a.v.f) == 0;
-      return a.v.f == b.v.f;
-    case SP_TAG_OBJ:
+sp_bool sp_rbval_eql_key_x(sp_RbVal a, sp_RbVal b) {
+  if (a.tag == SP_TAG_BIGINT) return sp_bigint_cmp((sp_Bigint *)a.v.p, (sp_Bigint *)b.v.p) == 0;
+  if (a.tag != SP_TAG_OBJ || b.tag != SP_TAG_OBJ) return FALSE;
       /* a Range of Times is eql? to another with the same ends */
       if (a.cls_id == SP_BUILTIN_TIME_RANGE && b.cls_id == SP_BUILTIN_TIME_RANGE)
         return sp_trange_eq((sp_TimeRange *)a.v.p, (sp_TimeRange *)b.v.p);
@@ -3422,29 +3315,6 @@ sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
         const sp_ObjRange *ra = (const sp_ObjRange *)a.v.p, *rb = (const sp_ObjRange *)b.v.p;
         if (!ra || !rb) return ra == rb;
         return ra->excl == rb->excl && sp_rbval_eql_key(ra->first, rb->first) && sp_rbval_eql_key(ra->last, rb->last);
-      }
-      /* Arrays are eql across storage kinds and element-wise eql (so 1 and 1.0
-         stay distinct): an IntArray [0, 0] key and a PolyArray [0, 0] lookup
-         (e.g. one from Array#product) must collide, so this runs BEFORE the
-         cls_id inequality check below (their kinds differ). Also covers
-         same-kind PolyArray keys. Paired with the value-based array hash
-         above (#2911). */
-      if (sp_poly_is_array_kind(a.cls_id) && sp_poly_is_array_kind(b.cls_id)) {
-        if (a.v.p == b.v.p && a.cls_id == b.cls_id) return TRUE;
-        sp_int n = sp_poly_length(a);
-        if (n != sp_poly_length(b)) return FALSE;
-        /* The same pair guard sp_poly_eql carries: this is the eql? a Hash
-           LOOKUP runs, so `h = {a => 1}; h[b]` with two distinct arrays that
-           each hold themselves walks into the same pair for ever without it. */
-        if (sp_poly_recur_seen(SP_POLY_RECUR_EQ, a.v.p, b.v.p)) return TRUE;
-        {
-          int mark = sp_poly_recur_push(SP_POLY_RECUR_EQ, a.v.p, b.v.p);
-          sp_bool r = TRUE;
-          for (sp_int i = 0; r && i < n; i++)
-            r = sp_rbval_eql_key(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i));
-          sp_poly_recur_pop(mark);
-          return r;
-        }
       }
       /* Hashes likewise, across variants and value by value with eql?: paired
          with the content hash above, so a Hash key is found by an equal one. */
@@ -3501,6 +3371,156 @@ sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
         }
       }
       return FALSE;
+}
+sp_int sp_rbval_hash_key(sp_RbVal v) {
+  switch (v.tag) {
+    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
+      return (sp_int)v.v.i;
+    case SP_TAG_BIGINT:
+      return sp_hash_key_x_fn ? sp_hash_key_x_fn(v) : 0;
+    case SP_TAG_ENCODING:
+      return v.v.s ? (sp_int)sp_str_hash(v.v.s) : 0;
+    /* A Class value keys by NAME, the way `==` on two of them compares: a
+       class box carries either a cls_id or a name, so hashing the box itself
+       made `h[Integer] = 1; h[Integer] = 2` two entries (and `group_by(&:class)`
+       one bucket per element). */
+    case SP_TAG_CLASS: {
+      const char *cn = sp_class_val_name(v);
+      return cn ? (sp_int)sp_str_hash(cn) : 0;
+    }
+    /* -0.0 and 0.0 are eql?, so they must hash alike: normalize the sign of
+       zero away before hashing the bits (#3651). */
+    case SP_TAG_FLT: { double f = v.v.f == 0.0 ? 0.0 : v.v.f;
+                       uint64_t b; memcpy(&b, &f, sizeof(b)); return (sp_int)b; }
+    case SP_TAG_OBJ:
+      /* A shared-string handle is `==` to the immediate string with the same
+         bytes, so it has to hash alike or a Hash keyed by one misses the
+         other -- the same rule as the array kinds just below (#4279). */
+      /* (its bytes straight from the handle, as sp_poly_to_s answers them:
+         naming the generic renderer here kept it in every program that keys
+         a Hash by an untyped value) */
+      if (sp_poly_is_strbuf(v)) { const char *hs = v.v.p ? sp_String_cstr((sp_String *)v.v.p) : NULL;
+                                  return hs ? (sp_int)sp_str_hash(hs) : 0; }
+      /* Arrays hash by value across storage kinds: an IntArray [0, 0] and a
+         PolyArray [0, 0] (e.g. one built by Array#product) are `==` and must
+         hash alike to collide in a Hash, so hash each element through
+         sp_rbval_hash_key rather than the raw IntArray words (#2911). */
+      if (sp_poly_is_array_kind(v.cls_id)) {
+        /* unsigned accumulator: the rolling h*31+x is meant to wrap, but on a
+           signed type that is UB rather than wraparound -- and this is a
+           static shared between the archive and every generated TU, so
+           two copies compiled under different flags could disagree and a Hash
+           lookup would silently miss. Same rule as the Rational key below. */
+        sp_int n = sp_poly_length(v);
+        /* A container reached from inside itself contributes a fixed value and
+           stops, the way CRuby's rb_exec_recursive_outer answers. It replaces a
+           depth counter that gave up on the WHOLE walk once it was 24 deep, so
+           `a << a` hashed like [] at every level. */
+        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
+        /* Seeded with the length (CRuby's rb_hash_start(len)) rather than 0:
+           from 0 the rolling h*31+x gave [], [0] and [nil] one hash, and it is
+           the length that keeps `a << a` apart from []. The salt is CRuby's
+           per-type seed: without one an empty Array and an empty Hash both
+           start (and end) at 0 and hash alike. Both array kinds take the SAME
+           salt, so an IntArray [0, 0] still collides with the PolyArray the
+           same numbers were rebuilt as. */
+        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_ARRAY;
+        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
+        /* a typed array's elements hold nothing, so they hash as plain keys */
+        int flat = v.cls_id == SP_BUILTIN_INT_ARRAY || v.cls_id == SP_BUILTIN_FLT_ARRAY ||
+                   v.cls_id == SP_BUILTIN_STR_ARRAY || v.cls_id == SP_BUILTIN_SYM_ARRAY;
+        if (flat)
+          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_key(sp_poly_arr_get(v, i));
+        else
+          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_member(sp_poly_arr_get(v, i));
+        sp_poly_recur_pop(mark);
+        return (sp_int)h;
+      }
+      if (sp_poly_is_hash_kind(v.cls_id)) {
+        /* Hashes hash by content, and Hash#hash does not depend on insertion
+           order, so the per-entry terms are combined with a commutative
+           operation: two `==` hashes must agree, whatever order they were
+           built in. Unsigned for the same reason the array accumulator is. */
+        sp_int n = sp_poly_length(v);
+        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
+        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_HASH;  /* length + salt, as the array above */
+        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
+        for (sp_int i = 0; i < n; i++) {
+          sp_RbVal k, val;
+          sp_poly_hash_pair(v, i, &k, &val);
+          /* Mix each pair before combining: the combination has to be
+             commutative (Hash#hash ignores insertion order), and a plain
+             xor-then-sum let {a: 2, b: 2} and {a: 7, b: 7} collide. */
+          uint64_t t = ((uint64_t)sp_rbval_hash_member(k) * 0x9E3779B97F4A7C15ULL) +
+                       (uint64_t)sp_rbval_hash_member(val);
+          t ^= t >> 33; t *= 0xff51afd7ed558ccdULL; t ^= t >> 33;
+          h += t;
+        }
+        sp_poly_recur_pop(mark);
+        return (sp_int)h;
+      }
+      /* the other builtins and the program's objects: sp_rbval_hash_key_x,
+         which a program holding such values installs (the generic render
+         hooks' constructor in lib/spinel_rt.h), so this one names no tower */
+      return sp_hash_key_x_fn ? sp_hash_key_x_fn(v) : (sp_int)((uintptr_t)v.v.p);
+  }
+  return 0;
+}
+
+sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
+  if (sp_rbval_is_string(a) || sp_rbval_is_string(b)) {
+    const char *x = sp_rbval_string_bytes(a), *y = sp_rbval_string_bytes(b);
+    return x == y || (x && y && sp_str_cmp_bytes(x, y) == 0);
+  }
+  if (a.tag != b.tag) return FALSE;
+  switch (a.tag) {
+    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
+      return a.v.i == b.v.i;
+    case SP_TAG_BIGINT:
+      return sp_eql_key_x_fn ? sp_eql_key_x_fn(a, b) : FALSE;
+    case SP_TAG_ENCODING:
+      if (a.v.s == b.v.s) return TRUE;
+      if (!a.v.s || !b.v.s) return FALSE;
+      return strcmp(a.v.s, b.v.s) == 0;
+    case SP_TAG_CLASS: {   /* by name, paired with the name-based hash above */
+      /* (the first name rooted while the second is built: sp_poly_eq_slow) */
+      const char *an = sp_class_val_name(a); SP_GC_ROOT_STR(an);
+      const char *bn = sp_class_val_name(b);
+      return (an && bn) ? strcmp(an, bn) == 0 : an == bn;
+    }
+    case SP_TAG_FLT:
+      /* a NaN is not == to itself, but CRuby's container lookups fall back on
+         identity, so the very same NaN is still found by its own key (#3650) */
+      if (a.v.f != a.v.f && b.v.f != b.v.f)
+        return memcmp(&a.v.f, &b.v.f, sizeof a.v.f) == 0;
+      return a.v.f == b.v.f;
+    case SP_TAG_OBJ:
+      /* Arrays are eql across storage kinds and element-wise eql (so 1 and 1.0
+         stay distinct): an IntArray [0, 0] key and a PolyArray [0, 0] lookup
+         (e.g. one from Array#product) must collide, so this runs BEFORE the
+         cls_id inequality check below (their kinds differ). Also covers
+         same-kind PolyArray keys. Paired with the value-based array hash
+         above (#2911). */
+      if (sp_poly_is_array_kind(a.cls_id) && sp_poly_is_array_kind(b.cls_id)) {
+        if (a.v.p == b.v.p && a.cls_id == b.cls_id) return TRUE;
+        sp_int n = sp_poly_length(a);
+        if (n != sp_poly_length(b)) return FALSE;
+        /* The same pair guard sp_poly_eql carries: this is the eql? a Hash
+           LOOKUP runs, so `h = {a => 1}; h[b]` with two distinct arrays that
+           each hold themselves walks into the same pair for ever without it. */
+        if (sp_poly_recur_seen(SP_POLY_RECUR_EQ, a.v.p, b.v.p)) return TRUE;
+        {
+          int mark = sp_poly_recur_push(SP_POLY_RECUR_EQ, a.v.p, b.v.p);
+          sp_bool r = TRUE;
+          for (sp_int i = 0; r && i < n; i++)
+            r = sp_rbval_eql_key(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i));
+          sp_poly_recur_pop(mark);
+          return r;
+        }
+      }
+      /* Hashes, the other builtins and the program's objects:
+         sp_rbval_eql_key_x (see sp_rbval_hash_key) */
+      return sp_eql_key_x_fn ? sp_eql_key_x_fn(a, b) : a.v.p == b.v.p;
   }
   return FALSE;
 }

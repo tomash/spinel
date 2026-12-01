@@ -1918,6 +1918,23 @@ static sp_int sp_basic_arr_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable);
 #define sp_poly_to_f(v) sp_basic_to_f(v)
 #define sp_poly_cmp(a, b, c) sp_basic_cmp(a, b, c)
 #define sp_poly_arr_cmp(a, b, c) sp_basic_arr_cmp(a, b, c)
+/* and the library's own join, sort, min/max and ==, which the generated code
+   and the header call by name */
+static const char *sp_basic_PolyArray_join(sp_PolyArray *a, const char *sep);
+static const char *sp_basic_poly_join(sp_RbVal a, const char *sep);
+static void sp_basic_sort_bang(sp_PolyArray *a);
+static sp_RbVal sp_basic_minmax_side(sp_PolyArray *a, int want_max);
+static sp_bool sp_basic_eq_slow(sp_RbVal a, sp_RbVal b);
+#define sp_PolyArray_join(a, s) sp_basic_PolyArray_join(a, s)
+#define sp_poly_join(a, s) sp_basic_poly_join(a, s)
+#define sp_PolyArray_sort_bang(a) sp_basic_sort_bang(a)
+#define sp_PolyArray_minmax_side(a, m) sp_basic_minmax_side(a, m)
+#define sp_poly_eq_slow(a, b) sp_basic_eq_slow(a, b)
+static const char *sp_basic_format_polyarr(const char *fmt, sp_PolyArray *a);
+#define sp_str_format_polyarr(f, a) sp_basic_format_polyarr(f, a)
+static sp_bool sp_basic_eql_key(sp_RbVal a, sp_RbVal b);
+static sp_RbVal sp_basic_get_sym(sp_RbVal v, sp_sym key);
+#define sp_poly_get_sym(v, k) sp_basic_get_sym(v, k)
 #endif
 /* the program's own Array#inspect, for an Array printed boxed (sp_poly_inspect),
    NULL where it has none */
@@ -10047,6 +10064,10 @@ static SP_INLINE sp_int sp_rbval_hash_member(sp_RbVal m) {
 }
 sp_int sp_rbval_hash_key(sp_RbVal v);
 sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b);
+extern sp_int (*sp_hash_key_x_fn)(sp_RbVal);           /* lib/sp_poly_cold.c */
+extern sp_bool (*sp_eql_key_x_fn)(sp_RbVal, sp_RbVal);
+sp_int sp_rbval_hash_key_x(sp_RbVal v);
+sp_bool sp_rbval_eql_key_x(sp_RbVal a, sp_RbVal b);
 /* dproc holds a Hash.new{} default block (arbitrary keys), lowered to a C fn
    with a boxed sp_RbVal key param. Called by _get on a miss. */
 typedef sp_RbVal (*sp_polypoly_dproc_t)(sp_PolyPolyHash *, sp_RbVal, void *);
@@ -10114,7 +10135,7 @@ static sp_bool sp_hash_default_is_proc(void *env) {
    key, while the compiled callback takes the table's key representation. */
 sp_RbVal sp_poly_hash_foreign_miss(sp_RbVal recv, sp_RbVal key);
 static sp_sym sp_thread_local_key(sp_RbVal k);
-sp_RbVal sp_poly_get_sym(sp_RbVal v, sp_sym key);
+sp_RbVal (sp_poly_get_sym)(sp_RbVal v, sp_sym key);
 /* What a boxed `x.to_h { |k, v| }` maps over (analyze rewrites it onto
    `map { }.to_h`): a Struct or Data value's member Hash, whose map yields
    the [member, value] pairs Struct#to_h yields, where the value's own map
@@ -13745,6 +13766,7 @@ SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
   sp_json_hpair_fn = sp_poly_hash_pair;
   sp_poly_inspect_fn = sp_basic_inspect;
   sp_poly_to_s_fn = sp_basic_to_s;
+  sp_eql_key_x_fn = sp_basic_eql_key;   /* a Hash used as a key */
   sp_json_mk_hash_fn = sp_json_new_strhash;
   sp_json_hash_set_fn = sp_json_strhash_set;
 }
@@ -13891,6 +13913,182 @@ static sp_int sp_basic_arr_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
   *comparable = TRUE;
   return (na > nb) - (na < nb);
 }
+/* Array#join over basic elements, as sp_PolyArray_join: Strings byte-exact,
+   nested Arrays joined in place (one that holds itself raises), anything
+   else by its to_s */
+static const char *sp_basic_PolyArray_join(sp_PolyArray *a, const char *sep);
+static const char *sp_basic_poly_join(sp_RbVal a, const char *sep) {
+  if (!sp_basic_is_ary(a)) return sp_basic_to_s(a);
+  if (a.cls_id == SP_BUILTIN_POLY_ARRAY) return sp_basic_PolyArray_join((sp_PolyArray *)a.v.p, sep);
+  SP_GC_ROOT_RBVAL(a);
+  return sp_basic_PolyArray_join(sp_poly_to_poly_array(a), sep);
+}
+static const char *sp_basic_PolyArray_join(sp_PolyArray *a, const char *sep) {
+  if (SP_UNLIKELY(!a)) sp_nil_recv("join");
+  SP_GC_ROOT(a); SP_GC_ROOT_STR(sep);
+  if (sp_poly_recur_seen(SP_POLY_RECUR_JOIN, a, NULL))
+    sp_poly_recur_raise(SP_POLY_RECUR_JOIN, "recursive array join");
+  int rmark = sp_poly_recur_push(SP_POLY_RECUR_JOIN, a, NULL);
+  sp_String *s = sp_String_new(""); SP_GC_ROOT(s);
+  for (sp_int i = 0; i < a->len; i++) {
+    if (i > 0 && sep) sp_String_append_bin(s, sep);
+    sp_RbVal e = a->data[i];
+    const char *part = sp_rbval_is_string(e) ? sp_rbval_string_bytes(e) : sp_basic_is_ary(e) ? sp_basic_poly_join(e, sep) : sp_basic_to_s(e);
+    if (part) sp_String_append_bin(s, part);
+  }
+  sp_poly_recur_pop(rmark);
+  return sp_str_from_bytes(s->data, (size_t)s->len);   /* a standalone String (#3151) */
+}
+/* the operand a failed comparison names: a number, nil, a boolean or a
+   Symbol by its inspect, anything else by its class */
+static const char *sp_basic_cmperr_desc(sp_RbVal v) {
+  switch (v.tag) {
+    case SP_TAG_INT: case SP_TAG_FLT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM: return sp_basic_inspect(v);
+    default: return sp_basic_cls(v);
+  }
+}
+static void sp_basic_cmp_raise(sp_RbVal a, sp_RbVal b) {
+  sp_raise_cls("ArgumentError", sp_sprintf("comparison of %s with %s failed", sp_basic_cls(a), sp_basic_cmperr_desc(b)));
+}
+/* Array#sort!, as sp_PolyArray_sort_bang: a stable merge sort over <=>;
+   an incomparable pair raises once the sort is done */
+static void sp_basic_msort(sp_RbVal *v, sp_RbVal *tmp, sp_int n, int *bad, sp_RbVal *ba, sp_RbVal *bb) {
+  if (n < 2) return;
+  sp_int h = n / 2;
+  sp_basic_msort(v, tmp, h, bad, ba, bb);
+  sp_basic_msort(v + h, tmp, n - h, bad, ba, bb);
+  sp_int i = 0, j = h, k = 0;
+  while (i < h && j < n) {
+    sp_bool ok = FALSE;
+    sp_int c = sp_basic_cmp(v[i], v[j], &ok);
+    if (!ok && !*bad) { *bad = 1; *ba = v[i]; *bb = v[j]; }
+    tmp[k++] = (ok && c > 0) ? v[j++] : v[i++];
+  }
+  while (i < h) tmp[k++] = v[i++];
+  while (j < n) tmp[k++] = v[j++];
+  memcpy(v, tmp, sizeof(sp_RbVal) * (size_t)n);
+}
+static void sp_basic_sort_bang(sp_PolyArray *a) {
+  if (SP_UNLIKELY(!a)) sp_nil_recv("sort!");
+  if (a->frozen) { sp_raise_frozen_array_at(a, SP_BUILTIN_POLY_ARRAY); return; }
+  SP_GC_ROOT(a);
+  if (a->len < 2) return;
+  sp_PolyArray *t = sp_PolyArray_new(); SP_GC_ROOT(t);   /* the merge buffer, marked */
+  for (sp_int i = 0; i < a->len; i++) sp_PolyArray_push(t, sp_box_nil());
+  int bad = 0; sp_RbVal ba = sp_box_nil(), bb = sp_box_nil();
+  SP_GC_ROOT_RBVAL(ba); SP_GC_ROOT_RBVAL(bb);
+  sp_basic_msort(a->data, t->data, a->len, &bad, &ba, &bb);
+  if (bad) sp_basic_cmp_raise(ba, bb);
+}
+static sp_RbVal sp_basic_minmax_side(sp_PolyArray *a, int want_max) {
+  if (SP_UNLIKELY(!a)) sp_nil_recv("minmax");
+  if (a->len == 0) return sp_box_nil();
+  SP_GC_ROOT(a);
+  sp_RbVal best = a->data[0]; SP_GC_ROOT_RBVAL(best);
+  for (sp_int i = 1; i < a->len; i++) {
+    sp_RbVal v = a->data[i];
+    sp_bool ok = FALSE;
+    sp_int r = sp_basic_cmp(best, v, &ok);
+    if (!ok) sp_basic_cmp_raise(best, v);
+    if (want_max ? r < 0 : r > 0) best = v;
+  }
+  return best;
+}
+/* == and eql? of basic values, as sp_poly_eq_slow: numbers by value (eql?:
+   of one kind too), Strings by bytes, the immediates by identity, Arrays
+   element by element, Hashes as the same pairs in any order */
+static sp_bool sp_basic_eq2(sp_RbVal a, sp_RbVal b, int eql);
+static sp_bool sp_basic_str_eq(sp_RbVal a, sp_RbVal b) {
+  const char *x = sp_rbval_string_bytes(a), *y = sp_rbval_string_bytes(b);
+  size_t n = sp_str_byte_len(x);
+  return n == sp_str_byte_len(y) && (n == 0 || !memcmp(x, y, n));
+}
+static sp_bool sp_basic_eq2(sp_RbVal a, sp_RbVal b, int eql) {
+  if ((a.tag == SP_TAG_INT || a.tag == SP_TAG_FLT) && (b.tag == SP_TAG_INT || b.tag == SP_TAG_FLT)) {
+    if (a.tag == SP_TAG_INT && b.tag == SP_TAG_INT) return a.v.i == b.v.i;
+    if (a.tag == SP_TAG_FLT && b.tag == SP_TAG_FLT) return a.v.f == b.v.f;
+    if (eql) return FALSE;
+    return (a.tag == SP_TAG_INT ? sp_int_flt_cmp(a.v.i, b.v.f) : sp_int_flt_cmp(b.v.i, a.v.f)) == 0;
+  }
+  if (sp_rbval_is_string(a) || sp_rbval_is_string(b)) return sp_rbval_is_string(a) && sp_rbval_is_string(b) && sp_basic_str_eq(a, b);
+  if (a.tag != b.tag) return FALSE;
+  switch (a.tag) {
+    case SP_TAG_NIL: return TRUE;
+    case SP_TAG_BOOL: return a.v.b == b.v.b;
+    case SP_TAG_SYM: return a.v.i == b.v.i;
+    case SP_TAG_CLASS: return a.cls_id == b.cls_id;
+    case SP_TAG_ENCODING: return a.v.s == b.v.s || (a.v.s && b.v.s && !strcmp(a.v.s, b.v.s));
+    default: break;
+  }
+  if (a.v.p == b.v.p) return TRUE;
+  if (sp_basic_is_ary(a) && sp_basic_is_ary(b)) {
+    SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
+    sp_int n = sp_poly_length(a);
+    if (n != sp_poly_length(b)) return FALSE;
+    for (sp_int i = 0; i < n; i++)
+      if (!sp_basic_eq2(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i), eql)) return FALSE;
+    return TRUE;
+  }
+  if (a.tag == SP_TAG_OBJ && b.tag == SP_TAG_OBJ && a.v.p && b.v.p && sp_poly_is_hash_kind(a.cls_id) && sp_poly_is_hash_kind(b.cls_id)) {
+    SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
+    sp_int n = sp_poly_length(a);
+    if (n != sp_poly_length(b)) return FALSE;
+    for (sp_int i = 0; i < n; i++) {
+      sp_RbVal k, v; sp_poly_hash_pair(a, i, &k, &v);
+      SP_GC_ROOT_RBVAL(k); SP_GC_ROOT_RBVAL(v);
+      sp_bool found = FALSE;
+      for (sp_int j = 0; j < n && !found; j++) {
+        sp_RbVal k2, v2; sp_poly_hash_pair(b, j, &k2, &v2);
+        if (sp_basic_eq2(k, k2, 1)) { if (!sp_basic_eq2(v, v2, eql)) return FALSE; found = TRUE; }
+      }
+      if (!found) return FALSE;
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+static sp_bool sp_basic_eq_slow(sp_RbVal a, sp_RbVal b) { return sp_basic_eq2(a, b, 0); }
+static sp_bool sp_basic_eql_key(sp_RbVal a, sp_RbVal b) { return sp_basic_eq2(a, b, 1); }
+/* v[:key] on a basic value, as sp_poly_get_sym: a Hash looks it up (a
+   String- or Integer-keyed one misses), a String, a Symbol or an Array is
+   CRuby's TypeError, nil has no [] */
+static sp_RbVal sp_basic_get_sym(sp_RbVal v, sp_sym key) {
+  sp_poly_coll_chk(v, "[]");
+  if (v.tag != SP_TAG_OBJ) {
+    if (sp_rbval_is_string(v) || v.tag == SP_TAG_SYM)
+      sp_raise_cls("TypeError", SPL("no implicit conversion of Symbol into Integer"));
+    return sp_box_nil();
+  }
+  switch (v.cls_id) {
+    case SP_BUILTIN_STRBUF: sp_raise_cls("TypeError", SPL("no implicit conversion of Symbol into Integer"));
+    case SP_BUILTIN_SYM_POLY_HASH: return sp_SymPolyHash_get((sp_SymPolyHash *)v.v.p, key);
+    case SP_BUILTIN_POLY_POLY_HASH: return sp_PolyPolyHash_get((sp_PolyPolyHash *)v.v.p, sp_box_sym(key));
+    case SP_BUILTIN_STR_POLY_HASH: case SP_BUILTIN_STR_STR_HASH: case SP_BUILTIN_STR_INT_HASH:
+    case SP_BUILTIN_INT_INT_HASH: case SP_BUILTIN_INT_STR_HASH:
+      return sp_poly_hash_foreign_miss(v, sp_box_sym(key));
+    default: break;
+  }
+  if (sp_poly_is_array_kind(v.cls_id)) sp_raise_cls("TypeError", SPL("no implicit conversion of Symbol into Integer"));
+  return sp_box_nil();
+}
+/* String#% over an Array, the library's own body (lib/sp_format_polyarr.inc)
+   compiled here: to_s / inspect / to_f are the basic ones above, and the
+   Bignum and Rational arms -- no such value in a basic program -- are stubs */
+static SP_NORETURN const char *sp_basic_no_tower(void) { sp_raise_cls("TypeError", "no Bignum or Rational under SP_POLY_BASIC"); }
+#define sp_bigint_to_s_base(b, base) ((void)(b), (void)(base), sp_basic_no_tower())
+#define sp_fmt_binary_big(spec, sl, conv, bs, out, n) ((void)(spec), (void)(sl), (void)(conv), (void)(bs), (void)(out), (void)(n), (int)(uintptr_t)sp_basic_no_tower())
+#define sp_poly_to_f_with_rational(v) sp_basic_to_f(v)
+static SP_NORETURN sp_ofloat sp_basic_no_obj_f(void) { sp_raise_cls("TypeError", "no program object under SP_POLY_BASIC"); }
+#define sp_poly_Float_ex(v, r) ((void)(v), (void)(r), sp_basic_no_obj_f())
+#define SP_FMT_LINKAGE static
+#define SP_FMT_FN sp_basic_format_polyarr
+#include "sp_format_polyarr.inc"
+#undef SP_FMT_FN
+#undef SP_FMT_LINKAGE
+#undef sp_bigint_to_s_base
+#undef sp_fmt_binary_big
+#undef sp_poly_to_f_with_rational
+#undef sp_poly_Float_ex
 static void sp_basic_puts_elems(sp_RbVal a) {
   sp_int n = sp_poly_length(a);
   if (sp_poly_recur_seen(SP_POLY_RECUR_PUTS, a.v.p, NULL)) { sp_io_stdout_check_frozen(); puts("[...]"); return; }
@@ -13927,6 +14125,8 @@ SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
      null-check every hook here). */
   sp_poly_inspect_fn = sp_poly_inspect;
   sp_poly_to_s_fn = sp_poly_to_s;
+  sp_hash_key_x_fn = sp_rbval_hash_key_x;
+  sp_eql_key_x_fn = sp_rbval_eql_key_x;
   /* JSON.parse builds objects as string-keyed hashes (CRuby returns String
      keys, and this matches a `{ "k" => v }` literal for equality). */
   sp_json_mk_hash_fn = sp_json_new_strhash;

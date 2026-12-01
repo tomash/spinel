@@ -1,7 +1,11 @@
 /* lib/sp_format_polyarr.inc -- the body of String#% over an Array of
    arguments, compiled twice: as sp_str_format_polyarr in lib/sp_poly_cold.c,
    and as sp_str_format_polyarr_nf, without the float conversions, in
-   lib/sp_format_nf.c (SP_FMT_NO_FLOAT). */
+   lib/sp_format_nf.c (SP_FMT_NO_FLOAT). Under SP_POLY_BASIC (mcu-trim) it is
+   also a static copy in each program (lib/spinel_rt.h), twice (with and
+   without SP_FMT_NO_FLOAT), whose to_s / inspect are the basic renderer's
+   and whose Bignum and Rational arms, unreachable there, name no tower
+   code. */
 SP_FMT_LINKAGE const char *SP_FMT_FN(const char *fmt, sp_PolyArray *a) {
   /* a %p or %s formats by inspect / to_s, which allocate: a list the call
      made for this (an Array of Floats boxed for it) was freed partway */
