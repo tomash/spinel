@@ -832,7 +832,7 @@ int emit_call_kernel_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
       buf_printf(g_pre, "const char *_t%d = %s; SP_GC_ROOT_STR(_t%d);\n", tf, fb.p ? fb.p : "", tf);
       free(fb.p);
       emit_pre_format_args(c, av, ac, ta);
-      buf_printf(b, "sp_str_format_polyarr(SP_STR_B(_t%d), _t%d)", tf, ta);
+      buf_printf(b, "%s(SP_STR_B(_t%d), _t%d)", str_format_fn(c, av[0]), tf, ta);
       return 1;
     }
     if (sp_streq(name, "rand")) {

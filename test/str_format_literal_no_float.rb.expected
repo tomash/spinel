@@ -10,4 +10,7 @@ b a b
 42
 
 :k
+042:ab
+42-2a
+[   ab]
 ArgumentError: invalid value for Integer(): "x"

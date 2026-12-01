@@ -19,6 +19,11 @@ puts "%d" % h[:n]
 puts "%s" % [nil]
 puts "%p" % [h[:sym]]
 
+# Kernel#format, printf and $stdout.printf take the same copy
+puts format("%03d:%s", h[:n], h[:s])
+printf("%d-%x\n", h[:n], h[:n])
+$stdout.printf("[%5s]\n", h[:s])
+
 begin
   "%d" % ["x"]
 rescue ArgumentError => e
