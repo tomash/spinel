@@ -13533,7 +13533,7 @@ static sp_RbVal sp_basic_binop_bad(const char *op, sp_RbVal a, sp_RbVal b) {
   sp_raise_cls("NoMethodError", sp_sprintf("undefined method '%s' for an instance of %s", op, sp_basic_cls(a)));
   return sp_box_nil();
 }
-static int sp_basic_is_ary(sp_RbVal v) { return v.tag == SP_TAG_OBJ && v.v.p && sp_poly_is_array_kind(v.cls_id); }
+static int sp_basic_is_ary(sp_RbVal v) { return v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id); }   /* (an empty typed Array may hold no storage) */
 static sp_RbVal sp_basic_add(sp_RbVal a, sp_RbVal b) {
   if (a.tag == SP_TAG_INT && b.tag == SP_TAG_INT) return SP_POLY_INT_OP(add, a.v.i, b.v.i);
   if (a.tag == SP_TAG_FLT && b.tag == SP_TAG_FLT) return sp_box_float(a.v.f + b.v.f);
@@ -13542,7 +13542,7 @@ static sp_RbVal sp_basic_add(sp_RbVal a, sp_RbVal b) {
   if (sp_rbval_is_string(a) && sp_rbval_is_string(b)) return sp_box_str_new(sp_str_concat(sp_rbval_string_bytes(a), sp_rbval_string_bytes(b)));
   if (sp_basic_is_ary(a) && sp_basic_is_ary(b)) {
     SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
-    sp_PolyArray *pa = sp_poly_to_poly_array(a); SP_GC_ROOT(pa);
+    sp_PolyArray *pa = sp_poly_to_poly_array(a); SP_GC_ROOT(pa);   /* (no storage: an empty Array) */
     sp_PolyArray *pb = sp_poly_to_poly_array(b); SP_GC_ROOT(pb);
     return sp_box_poly_array(sp_PolyArray_concat(pa, pb));
   }
@@ -13553,6 +13553,12 @@ static sp_RbVal sp_basic_sub(sp_RbVal a, sp_RbVal b) {
   if (a.tag == SP_TAG_FLT && b.tag == SP_TAG_FLT) return sp_box_float(a.v.f - b.v.f);
   if (a.tag == SP_TAG_FLT && b.tag == SP_TAG_INT) return sp_box_float(a.v.f - (sp_float)b.v.i);
   if (a.tag == SP_TAG_INT && b.tag == SP_TAG_FLT) return sp_box_float((sp_float)a.v.i - b.v.f);
+  if (sp_basic_is_ary(a) && sp_basic_is_ary(b)) {   /* the set difference (#3475) */
+    SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
+    sp_PolyArray *pa = sp_poly_to_poly_array(a); SP_GC_ROOT(pa);
+    sp_PolyArray *pb = sp_poly_to_poly_array(b); SP_GC_ROOT(pb);
+    return sp_box_poly_array(sp_PolyArray_difference(pa, pb));
+  }
   return sp_basic_binop_bad("-", a, b);
 }
 static sp_RbVal sp_basic_mul(sp_RbVal a, sp_RbVal b) {
@@ -13616,6 +13622,11 @@ static sp_int sp_basic_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
     sp_int c = sp_str_cmp_bytes(sp_rbval_string_bytes(a), sp_rbval_string_bytes(b));
     return (c > 0) - (c < 0);
   }
+  if (a.tag == SP_TAG_SYM && b.tag == SP_TAG_SYM) {   /* Symbol#<=>: by name */
+    *comparable = TRUE;
+    sp_int c = sp_str_cmp_bytes(sp_sym_to_s_frozen((sp_sym)a.v.i), sp_sym_to_s_frozen((sp_sym)b.v.i));
+    return (c > 0) - (c < 0);
+  }
   if (sp_basic_is_ary(a) && sp_basic_is_ary(b)) return sp_basic_arr_cmp(a, b, comparable);
   if (a.tag == SP_TAG_CLASS && b.tag == SP_TAG_CLASS && sp_class_cmp_fn) {
     sp_RbVal c = sp_class_cmp_fn(a, b);
@@ -13625,12 +13636,37 @@ static sp_int sp_basic_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
   *comparable = FALSE;
   return 0;
 }
+/* Object#<=>'s answer for two values with no ordering: 0 for one object */
+static int sp_basic_same(sp_RbVal a, sp_RbVal b) {
+  if (a.tag != b.tag) return 0;
+  switch (a.tag) {
+    case SP_TAG_NIL: return 1;
+    case SP_TAG_BOOL: return a.v.b == b.v.b;
+    case SP_TAG_SYM: case SP_TAG_INT: return a.v.i == b.v.i;
+    case SP_TAG_OBJ: return a.v.p == b.v.p;
+    default: return 0;
+  }
+}
+/* Array#<=>, as sp_poly_arr_cmp: one object is 0; elements by <=> (a pair of
+   values with no ordering is 0 when it is one object, else the arrays are
+   not comparable); a pair met again inside itself counts as equal and the
+   lengths decide */
 static sp_int sp_basic_arr_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
+  if (a.v.p == b.v.p) { *comparable = TRUE; return 0; }
   SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
-  sp_int na = sp_poly_length(a), nb = sp_poly_length(b);
-  for (sp_int i = 0; i < na && i < nb; i++) {
-    sp_int c = sp_basic_cmp(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i), comparable);
-    if (!*comparable || c) return c;
+  sp_int na = sp_poly_arr_len(a), nb = sp_poly_arr_len(b), n = na < nb ? na : nb;
+  if (!sp_poly_recur_seen(SP_POLY_RECUR_EQ, a.v.p, b.v.p)) {
+    int mark = sp_poly_recur_push(SP_POLY_RECUR_EQ, a.v.p, b.v.p);
+    for (sp_int i = 0; i < n; i++) {
+      sp_RbVal x = sp_poly_arr_get(a, i), y = sp_poly_arr_get(b, i);
+      sp_int c = sp_basic_cmp(x, y, comparable);
+      if (!*comparable) {
+        if (sp_basic_same(x, y)) { *comparable = TRUE; continue; }
+        sp_poly_recur_pop(mark); return 0;
+      }
+      if (c) { sp_poly_recur_pop(mark); return c; }
+    }
+    sp_poly_recur_pop(mark);
   }
   *comparable = TRUE;
   return (na > nb) - (na < nb);
@@ -13641,6 +13677,7 @@ static sp_int sp_basic_arr_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
 static const char *sp_basic_PolyArray_join(sp_PolyArray *a, const char *sep);
 static const char *sp_basic_poly_join(sp_RbVal a, const char *sep) {
   if (!sp_basic_is_ary(a)) return sp_basic_to_s(a);
+  if (!a.v.p) return sp_str_empty;
   if (a.cls_id == SP_BUILTIN_POLY_ARRAY) return sp_basic_PolyArray_join((sp_PolyArray *)a.v.p, sep);
   SP_GC_ROOT_RBVAL(a);
   return sp_basic_PolyArray_join(sp_poly_to_poly_array(a), sep);
@@ -13652,14 +13689,23 @@ static const char *sp_basic_PolyArray_join(sp_PolyArray *a, const char *sep) {
     sp_poly_recur_raise(SP_POLY_RECUR_JOIN, "recursive array join");
   int rmark = sp_poly_recur_push(SP_POLY_RECUR_JOIN, a, NULL);
   sp_String *s = sp_String_new(""); SP_GC_ROOT(s);
+  int st = -1;   /* the joined encoding, part by part (sp_str_enc_step), as the library's join */
   for (sp_int i = 0; i < a->len; i++) {
-    if (i > 0 && sep) sp_String_append_bin(s, sep);
+    if (i > 0 && sep) {
+      st = sp_str_enc_step(st, s->data, (size_t)s->len, sep, sp_str_byte_len(sep), sp_str_is_binary(sep));
+      sp_String_append_bin(s, sep);
+    }
     sp_RbVal e = a->data[i];
     const char *part = sp_rbval_is_string(e) ? sp_rbval_string_bytes(e) : sp_basic_is_ary(e) ? sp_basic_poly_join(e, sep) : sp_basic_to_s(e);
-    if (part) sp_String_append_bin(s, part);
+    if (part) {
+      st = sp_str_enc_step(st, s->data, (size_t)s->len, part, sp_str_byte_len(part), sp_str_is_binary(part));
+      sp_String_append_bin(s, part);
+    }
   }
   sp_poly_recur_pop(rmark);
-  return sp_str_from_bytes(s->data, (size_t)s->len);   /* a standalone String (#3151) */
+  const char *r = sp_str_from_bytes(s->data, (size_t)s->len);   /* a standalone String (#3151) */
+  if (st == 1 && r && s->len > 0) sp_str_mark_binary((char *)r);
+  return r;
 }
 /* the operand a failed comparison names: a number, nil, a boolean or a
    Symbol by its inspect, anything else by its class */
@@ -13738,17 +13784,23 @@ static sp_bool sp_basic_eq2(sp_RbVal a, sp_RbVal b, int eql) {
     case SP_TAG_NIL: return TRUE;
     case SP_TAG_BOOL: return a.v.b == b.v.b;
     case SP_TAG_SYM: return a.v.i == b.v.i;
-    case SP_TAG_CLASS: return a.cls_id == b.cls_id;
+    case SP_TAG_CLASS: {   /* by name, as a class box carries an id or a name */
+      const char *x = sp_class_val_name(a), *y = sp_class_val_name(b);
+      return x == y || (x && y && !strcmp(x, y));
+    }
     case SP_TAG_ENCODING: return a.v.s == b.v.s || (a.v.s && b.v.s && !strcmp(a.v.s, b.v.s));
     default: break;
   }
   if (a.v.p == b.v.p) return TRUE;
   if (sp_basic_is_ary(a) && sp_basic_is_ary(b)) {
     SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
-    sp_int n = sp_poly_length(a);
-    if (n != sp_poly_length(b)) return FALSE;
+    sp_int n = sp_poly_arr_len(a);
+    if (n != sp_poly_arr_len(b)) return FALSE;
+    if (sp_poly_recur_seen(SP_POLY_RECUR_EQ, a.v.p, b.v.p)) return TRUE;   /* met again inside itself */
+    int mark = sp_poly_recur_push(SP_POLY_RECUR_EQ, a.v.p, b.v.p);
     for (sp_int i = 0; i < n; i++)
-      if (!sp_basic_eq2(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i), eql)) return FALSE;
+      if (!sp_basic_eq2(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i), eql)) { sp_poly_recur_pop(mark); return FALSE; }
+    sp_poly_recur_pop(mark);
     return TRUE;
   }
   if (a.tag == SP_TAG_OBJ && b.tag == SP_TAG_OBJ && a.v.p && b.v.p && sp_poly_is_hash_kind(a.cls_id) && sp_poly_is_hash_kind(b.cls_id)) {
