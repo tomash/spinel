@@ -4560,6 +4560,15 @@ sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
   return sp_eql_strict_inner(b, a, 1);
 }
 
+/* The entry points SP_POLY_BASIC's header copies name for the keys past the
+   basic values. Upstream's eql? now runs through sp_eql_strict_inner and the
+   hash through one function, so both are the full versions here (the split
+   that kept the tower out of a basic program's keys is still to be redone). */
+sp_int (*sp_hash_key_x_fn)(sp_RbVal) = NULL;
+sp_bool (*sp_eql_key_x_fn)(sp_RbVal, sp_RbVal) = NULL;
+sp_int sp_rbval_hash_key_x(sp_RbVal v) { return sp_rbval_hash_key(v); }
+sp_bool sp_rbval_eql_key_x(sp_RbVal a, sp_RbVal b) { return sp_rbval_eql_key(a, b); }
+
 const char *sp_io_read_splat(sp_File *f, sp_PolyArray *a) {
   SP_GC_ROOT(f);
   SP_GC_ROOT(a);
