@@ -1303,8 +1303,8 @@ typedef struct {
   int gen_obj_hash, gen_obj_to_json, gen_obj_to_h, gen_obj_struct_values;
   int gen_cls_answers, gen_obj_with, gen_obj_hashkey, gen_obj_valeq;
   int re_init_needed;
-  int tu_nonflat_poly, tu_flat_float;
-  int tu_poly_exotic, tu_any_float;   /* MCU: a value past the basic renderer's (SP_TU_POLY_BASIC); a Float anywhere */   /* MCU: poly hooks beyond flat Integer/Float/String Arrays; a Float Array among them */
+  int tu_nonflat_poly, tu_flat_float;   /* MCU: poly hooks beyond flat Integer/Float/String Arrays; a Float Array among them */
+  int tu_poly_exotic, tu_any_float;   /* MCU: a value past the basic renderer's (SP_TU_POLY_BASIC); a Float anywhere */
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
