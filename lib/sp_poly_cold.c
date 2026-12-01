@@ -2013,354 +2013,11 @@ const char *sp_pm_len_msg(sp_RbVal arr, sp_int want, int at_least) {
 }
 
 /* format(*args) with boxed arguments (spinel_rt.h) */
-const char *sp_str_format_polyarr(const char *fmt, sp_PolyArray *a) {
-  /* a %p or %s formats by inspect / to_s, which allocate: a list the call
-     made for this (an Array of Floats boxed for it) was freed partway */
-  SP_GC_ROOT_STR(fmt); SP_GC_ROOT(a);
-  /* the format's bytes, a NUL among them: CRuby copies one like any other
-     byte, where reading it as a C string ended the format there */
-  size_t flen = sp_str_byte_len(fmt);
-  const char *pend = fmt + flen;
-  size_t cap = flen + 64;
-  char *buf = (char *)malloc(cap);
-  if (!buf) { perror("malloc"); exit(1); }
-  size_t out = 0; sp_int idx = 0; const char *p = fmt;
-  int anybin = 0;   /* a BINARY %s argument makes the result BINARY, as CRuby's format does */
-  /* CRuby refuses to mix numbered (%1$s), sequential (%s) and named (%<a>d)
-     references in one format string (#3723) */
-  sp_bool used_numbered = FALSE, used_sequential = FALSE, used_named = FALSE;
-  sp_RbVal named_v = sp_box_nil(); SP_GC_ROOT_RBVAL(named_v);
-  while (p < pend) {
-    if (*p != '%') {
-      if (out + 1 >= cap) { cap = cap * 2; buf = (char *)realloc(buf, cap); }
-      buf[out++] = *p++; continue;
-    }
-    if (p[1] == '%') {
-      if (out + 1 >= cap) { cap = cap * 2; buf = (char *)realloc(buf, cap); }
-      buf[out++] = '%'; p += 2; continue;
-    }
-    char spec[64]; size_t sl = 0; spec[sl++] = *p++;
-    sp_bool this_numbered = FALSE;
-    /* positional argument reference: %N$conv selects the Nth (1-based) arg */
-    {
-      const char *q = p; sp_int argnum = 0; sp_bool overflow = FALSE;
-      while (*q >= '0' && *q <= '9') {
-        if (sp_int_mul_overflow_p(argnum, 10, &argnum) ||
-            sp_int_add_overflow_p(argnum, *q - '0', &argnum)) { overflow = TRUE; break; }
-        q++;
-      }
-      if (!overflow && argnum > 0 && *q == '$') {
-        idx = argnum - 1; p = q + 1;
-        if (used_sequential || used_named) { free(buf); sp_raise_cls("ArgumentError", "numbered(1) after unnumbered(1)"); }
-        used_numbered = TRUE; this_numbered = TRUE;
-      }
-    }
-    /* %<name>conv / %{name}: named reference into the format's hash argument,
-       which may stand anywhere among the flags and width (`%-5<s>s`,
-       `%0<n>5d`). %<name> substitutes the value for the conversion that
-       follows; %{name} is the conversion itself, the value's to_s, padded as
-       a %s when flags came before it. */
-    named_v = sp_box_nil();
-    sp_bool have_named = FALSE, brace_named = FALSE;
-    while (p < pend && sl < sizeof(spec) - 8) {
-      char c = *p;
-      if (c == '*') {
-        /* dynamic width / precision: the next positional argument supplies the
-           number (a negative width left-justifies, like printf) */
-        /* `*N$` takes the Nth argument (1-based), as a numbered reference */
-        sp_int wpos = 0; const char *wq = p + 1;
-        while (wq < pend && *wq >= '0' && *wq <= '9' && wpos < 100000000) wpos = wpos * 10 + (*wq++ - '0');
-        sp_RbVal wv;
-        /* (numbered and unnumbered references do not mix, CRuby's messages) */
-        if (wpos > 0 && wq < pend && *wq == '$') {
-          if (used_sequential) { free(buf); sp_raise_cls("ArgumentError", sp_sprintf("numbered(%lld) after unnumbered(%lld)", (long long)wpos, (long long)idx)); }
-          if (wpos > a->len) { free(buf); sp_raise_cls("ArgumentError", "too few arguments"); }
-          wv = a->data[wpos - 1];
-          used_numbered = TRUE;
-          p = wq;   /* (at the `$`, which the p++ below steps past) */
-        }
-        else {
-          if (used_numbered) { free(buf); sp_raise_cls("ArgumentError", sp_sprintf("unnumbered(%lld) mixed with numbered", (long long)idx + 1)); }
-          if (idx >= a->len) { free(buf); sp_raise_cls("ArgumentError", "too few arguments"); }
-          wv = a->data[idx]; idx++;
-          used_sequential = TRUE;
-        }
-        if (wv.tag == SP_TAG_FLT && !(wv.v.f >= (sp_float)INTPTR_MIN && wv.v.f < -(sp_float)INTPTR_MIN)) {
-          free(buf); sp_float_arg_check(wv.v.f);
-        }
-        long long wnum = (wv.tag == SP_TAG_INT) ? (long long)wv.v.i
-                       : (wv.tag == SP_TAG_FLT) ? (long long)wv.v.f : 0;
-        /* an Integer past what a C int holds is CRuby's RangeError, not a size */
-        if (wv.tag == SP_TAG_INT && (wnum > INT32_MAX || wnum < INT32_MIN)) {
-          free(buf);
-          sp_raise_cls("RangeError", sp_sprintf("integer %lld too %s to convert to 'int'",
-                                                wnum, wnum < 0 ? "small" : "big"));
-        }
-        /* a negative PRECISION is ignored (a negative width left-justifies) */
-        if (wnum < 0 && sl > 0 && spec[sl - 1] == '.') { sl--; p++; continue; }
-        char wbuf[24]; int wl = snprintf(wbuf, sizeof wbuf, "%lld", wnum);
-        if (sl + (size_t)wl < sizeof(spec) - 8) { memcpy(spec + sl, wbuf, (size_t)wl); sl += (size_t)wl; }
-        p++;
-      }
-      else if (c == '-' || c == '+' || c == ' ' || c == '#' || c == '0' || c == '.' || (c >= '0' && c <= '9')) { spec[sl++] = c; p++; }
-      else if ((c == '<' || c == '{') && !have_named) {
-        char nclose = (c == '<') ? '>' : '}';
-        char nm[64]; size_t nl = 0; const char *q = p + 1;
-        while (*q && *q != nclose && nl < sizeof nm - 1) nm[nl++] = *q++;
-        nm[nl] = 0;
-        if (*q != nclose) break;
-        p = q + 1;
-        if (used_numbered || used_sequential) { free(buf); sp_raise_cls("ArgumentError", sp_sprintf("named%c%s%c after unnumbered(1)", c, nm, nclose)); }
-        named_v = sp_fmt_named_ref(a, nm, nclose, buf);
-        have_named = TRUE;
-        used_named = TRUE;
-        if (nclose == '}') { brace_named = TRUE; break; }
-      }
-      else break;
-    }
-    if (brace_named && sl == 0) {
-      const char *sv2 = sp_poly_to_s(named_v);
-      size_t svl = sv2 ? strlen(sv2) : 0;
-      if (out + svl + 1 >= cap) { cap = (out + svl) * 2 + 64; buf = (char *)realloc(buf, cap); }
-      if (svl) memcpy(buf + out, sv2, svl);
-      out += svl;
-      continue;
-    }
-    /* a trailing bare `%` is a malformed format, not a literal (#3723) */
-    if (!brace_named && p >= pend) { free(buf); sp_raise_cls("ArgumentError", "incomplete format specifier; use %% (double %) instead"); }
-    char conv = brace_named ? 's' : *p++; spec[sl++] = conv;
-    /* Ruby's %u is %d: it prints a negative as -N rather than wrapping */
-    if (conv == 'u') { conv = 'd'; spec[sl - 1] = 'd'; }
-    char fmt_use[80];
-    if (conv == 'd' || conv == 'i') {
-      memcpy(fmt_use, spec, sl - 1);
-      fmt_use[sl - 1] = 'l'; fmt_use[sl] = 'l'; fmt_use[sl + 1] = conv; fmt_use[sl + 2] = 0;
-    }
-else {
-      memcpy(fmt_use, spec, sl); fmt_use[sl] = 0;
-    }
-    char tmp[256]; int wn = 0;
-    char *wide = NULL;   /* a field longer than tmp, formatted again into the heap */
-    sp_RbVal v;
-    if (have_named) v = named_v;
-    else {
-      /* CRuby raises rather than padding a missing argument with nil/0 */
-      if (idx >= a->len) { free(buf); sp_raise_cls("ArgumentError", "too few arguments"); }
-      if (!this_numbered) {
-        if (used_named) { free(buf); sp_raise_cls("ArgumentError", "unnumbered(1) mixed with named"); }
-        if (used_numbered) { free(buf); sp_raise_cls("ArgumentError", "unnumbered(1) mixed with numbered"); }
-        used_sequential = TRUE;
-      }
-      v = a->data[idx]; idx++;
-    }
-    const char *text = sp_rbval_string_bytes(v);
-    if (conv == 'd' || conv == 'i' || conv == 'x' || conv == 'X' || conv == 'o' ||
-        conv == 'b' || conv == 'B') {
-      long long lv = 0;
-      /* A BIGNUM does not fit the long long the conversions below format, and
-         truncating it printed 0 for every value past 64 bits. Render its own
-         digits in the requested base and pass them through the spec as a
-         string, which keeps the width and left-justify flags (#4010). */
-      if (v.tag == SP_TAG_BIGINT && v.v.p) {
-        sp_int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o') ? 8
-                    : (conv == 'b' || conv == 'B') ? 2 : 10;
-        const char *bs = sp_bigint_to_s_base((sp_Bigint *)v.v.p, base);
-        if (!bs) bs = "0";
-        /* a non-decimal base goes through the binary formatter: a negative
-           one is shown as its two's complement, as an Integer's is */
-        if (base != 10) {
-          wn = sp_fmt_binary_big(spec, sl, conv, bs, tmp, sizeof(tmp));
-          for (size_t wsz = sizeof(tmp) * 2; wn >= (int)(wsz / 2) && wsz <= ((size_t)1 << 30); wsz *= 2) {
-            char *w2 = (char *)realloc(wide, wsz);
-            if (!w2) { wn = (int)sizeof(tmp); free(wide); wide = NULL; break; }
-            wide = w2;
-            wn = sp_fmt_binary_big(spec, sl, conv, bs, wide, wsz);
-          }
-        }
-        else {
-        /* The sign and base flags belong to the digits, not to the %s that
-           carries the width: compose them in, then keep only the width and
-           left-justify flags in the spec printf sees. */
-        int neg_b = bs[0] == '-';
-        char pre[8]; int pl = 0;
-        if (!neg_b) for (int fi = 1; fi < sl - 1; fi++) {
-          if (spec[fi] == '+') { pre[pl++] = '+'; break; }
-          if (spec[fi] == ' ') { pre[pl++] = ' '; break; }
-          if (spec[fi] != '-' && spec[fi] != '#' && spec[fi] != '0') break;
-        }
-        for (int fi = 1; fi < sl - 1; fi++) {
-          if (spec[fi] == '#') {
-            if (base == 16) { pre[pl++] = '0'; pre[pl++] = (conv == 'X') ? 'X' : 'x'; }
-            else if (base == 8) pre[pl++] = '0';
-            else if (base == 2) { pre[pl++] = '0'; pre[pl++] = (conv == 'B') ? 'B' : 'b'; }
-            break;
-          }
-          if (spec[fi] < '0' || spec[fi] > '9') continue;
-          break;
-        }
-        pre[pl] = 0;
-        char digits[512];
-        snprintf(digits, sizeof digits, "%s%s%s", neg_b ? "-" : "", pre, bs + (neg_b ? 1 : 0));
-        char bfmt[80]; int bl = 0;
-        bfmt[bl++] = '%';
-        for (int fi = 1; fi < sl - 1; fi++)
-          if (spec[fi] == '-' || (spec[fi] >= '0' && spec[fi] <= '9' && !(bl == 1 && spec[fi] == '0')))
-            bfmt[bl++] = spec[fi];
-        bfmt[bl++] = 's'; bfmt[bl] = 0;
-        wn = snprintf(tmp, sizeof(tmp), bfmt, digits);
-        if (wn >= (int)sizeof(tmp) && (wide = (char *)malloc((size_t)wn + 1)) != NULL)
-          snprintf(wide, (size_t)wn + 1, bfmt, digits);
-        else if (wn >= (int)sizeof(tmp)) wn = (int)sizeof(tmp) - 1;
-        if (conv == 'X') for (char *q = wide ? wide : tmp; *q; q++) if (*q >= 'a' && *q <= 'f') *q -= 32;
-        }
-      }
-      else {
-      if (v.tag == SP_TAG_FLT && !(v.v.f >= (sp_float)INTPTR_MIN && v.v.f < -(sp_float)INTPTR_MIN)) {
-        free(buf); (void)sp_float_to_i_checked(v.v.f);
-      }
-      if (v.tag == SP_TAG_INT) lv = (long long)v.v.i;
-      else if (v.tag == SP_TAG_FLT) lv = (long long)v.v.f;
-      /* a String argument converts the way Integer() does, so unparseable text
-         is an ArgumentError rather than a silent zero (#3554) */
-      else if (text) lv = (long long)sp_str_to_i_strict(text);
-      /* Anything else is not a number at all, and formatting it as 0 was a
-         quiet wrong answer where CRuby refuses (#4010). Same wording and same
-         value spelling as Integer() uses. */
-      else { free(buf); sp_raise_cls("TypeError", sp_sprintf("can't convert %s into Integer", sp_convert_src_name(v))); }
-      /* the non-decimal bases go through our own formatter: C's printf drops
-         the '+' and ' ' flags on them and has no two's-complement form */
-      if (conv == 'd' || conv == 'i') {
-        wn = snprintf(tmp, sizeof(tmp), fmt_use, lv);
-        if (wn >= (int)sizeof(tmp) && (wide = (char *)malloc((size_t)wn + 1)) != NULL)
-          snprintf(wide, (size_t)wn + 1, fmt_use, lv);
-        else if (wn >= (int)sizeof(tmp)) wn = (int)sizeof(tmp) - 1;
-      }
-      else {
-        wn = sp_fmt_binary(spec, sl, conv, lv, tmp, sizeof(tmp));
-        /* it stops at the buffer's end: a wider field is formatted again */
-        for (size_t wsz = sizeof(tmp) * 2; wn >= (int)(wsz / 2) && wsz <= ((size_t)1 << 30); wsz *= 2) {
-          char *w2 = (char *)realloc(wide, wsz);
-          if (!w2) { wn = (int)sizeof(tmp); free(wide); wide = NULL; break; }
-          wide = w2;
-          wn = sp_fmt_binary(spec, sl, conv, lv, wide, wsz);
-        }
-      }
-      }
-    }
-else if (conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' ||
-         conv == 'a' || conv == 'A') {
-      double dv = 0;
-      if (v.tag == SP_TAG_FLT) dv = v.v.f;
-      else if (v.tag == SP_TAG_INT) dv = (double)v.v.i;
-      else if (sp_poly_is_rational(v)) dv = sp_poly_to_f_with_rational(v);
-      else if (v.tag == SP_TAG_BIGINT) dv = sp_poly_to_f(v);
-      /* a String converts the way Float() does; anything else is not a number
-         and CRuby refuses rather than formatting a zero (#4010) */
-      else if (sp_rbval_is_string(v)) dv = (double)sp_str_to_f_strict(text ? text : sp_str_empty);
-      /* a user object converts through its #to_f, which may allocate */
-      else if (sp_poly_is_user_obj(v)) {
-        SP_GC_ROOT(a); SP_GC_ROOT_STR(fmt);
-        dv = sp_poly_Float_ex(v, 1).v;
-      }
-      else { free(buf); sp_raise_cls("TypeError", sp_sprintf("can't convert %s into Float", sp_convert_src_name(v))); }
-      /* Ruby prints non-finite floats as Inf/-Inf/NaN (C printf lowercases) */
-      if (!isfinite(dv)) wn = snprintf(tmp, sizeof(tmp), "%s", isnan(dv) ? "NaN" : dv > 0 ? "Inf" : "-Inf");
-      /* pinned "C" locale so the decimal point is always '.', not the process
-         locale's separator (the printf field/flag machinery stays libc's) */
-      else wn = sp_snprintf_ruby_float(tmp, sizeof(tmp), fmt_use, dv);
-      /* `%.2f` of 1e300 is over 300 characters: snprintf answered the full
-         length and tmp held only its first 255, and the copy below read past
-         it (DBL_MAX printed stack bytes) */
-      if (wn >= (int)sizeof(tmp) && isfinite(dv)) {
-        wide = (char *)malloc((size_t)wn + 1);
-        if (wide) sp_snprintf_ruby_float(wide, (size_t)wn + 1, fmt_use, dv);
-        else wn = (int)sizeof(tmp) - 1;
-      }
-    }
-else if (conv == 's' || conv == 'p') {
-      /* %s is to_s, %p is inspect -- for every tag (symbols, arrays, hashes,
-         booleans, user objects), not just the scalar three. Hash/Array to_s
-         is its inspect, which sp_poly_to_s already returns. %p is the same
-         conversion over the inspect text (C's %p is a pointer). */
-      const char *sv = (conv == 's') ? sp_poly_to_s(v) : sp_poly_inspect(v);
-      if (!sv) sv = "";
-      if (conv == 's' && sp_str_is_binary(sv)) anybin = 1;
-      /* The field is composed by hand: snprintf's %s counts BYTES, so a width
-         or a precision fell in the middle of a multibyte character (`%.1s` of
-         "日本" cut it in half, `%-6s` padded it by its byte count), it stops at
-         an embedded NUL, and a field wider than the 256-byte buffer it wrote
-         into was copied out of that buffer whole. CRuby's width and precision
-         count characters, as String#length does; the value's length in bytes
-         is its own (an embedded NUL is a byte of the string, #4632). The '0',
-         '+', ' ' and '#' flags mean nothing to a String. */
-      size_t svl = sp_str_byte_len(sv);
-      int left = 0, width = 0, prec = -1, in_prec = 0;
-      for (size_t fi = 1; fi + 1 < sl; fi++) {
-        char fc = spec[fi];
-        if (fc == '-') left = 1;
-        else if (fc == '.') { in_prec = 1; prec = 0; }
-        else if (fc >= '0' && fc <= '9') {
-          int *np = in_prec ? &prec : &width;
-          if (*np > (INT32_MAX - (fc - '0')) / 10) {
-            free(buf);
-            sp_raise_cls("ArgumentError", in_prec ? "precision too big" : "width too big");
-          }
-          *np = *np * 10 + (fc - '0');
-        }
-      }
-      sp_int nch = sp_str_length(sv);
-      if (prec >= 0 && prec < nch) { svl = sp_utf8_byte_offset(sv, prec); nch = prec; }
-      size_t pad = (sp_int)width > nch ? (size_t)((sp_int)width - nch) : 0;
-      if (out + svl + pad + 1 >= cap) { cap = (out + svl + pad) * 2 + 64; buf = (char *)realloc(buf, cap); }
-      if (!left) { memset(buf + out, ' ', pad); out += pad; }
-      memcpy(buf + out, sv, svl); out += svl;
-      if (left) { memset(buf + out, ' ', pad); out += pad; }
-      continue;
-    }
-else if (conv == 'c') {
-      /* an Integer is a codepoint (UTF-8 encoded), a String contributes its
-         first whole character -- not a single truncated byte (#3083) */
-      char cbuf[8]; int clen = 0;
-      if (v.tag == SP_TAG_INT) clen = sp_utf8_encode((uint32_t)v.v.i, cbuf);
-      else if (text && text[0]) {
-        clen = sp_utf8_advance(text);
-        if (clen > 8) clen = 8;
-        memcpy(cbuf, text, (size_t)clen);
-      }
-      /* the character occupies one column; honor a width and the '-' flag */
-      int left = 0, width = 0;
-      for (size_t fi = 1; fi + 1 < sl; fi++) {
-        char fc = spec[fi];
-        if (fc == '-') left = 1;
-        else if (fc >= '0' && fc <= '9') width = width * 10 + (fc - '0');
-      }
-      int pad = width > 1 ? width - 1 : 0;
-      if ((size_t)(clen + pad) >= sizeof(tmp)) pad = (int)sizeof(tmp) - clen - 1;
-      if (pad < 0) pad = 0;
-      int o2 = 0;
-      if (!left) for (int i = 0; i < pad; i++) tmp[o2++] = ' ';
-      memcpy(tmp + o2, cbuf, (size_t)clen); o2 += clen;
-      if (left) for (int i = 0; i < pad; i++) tmp[o2++] = ' ';
-      tmp[o2] = 0;
-      wn = o2;
-    }
-else {
-      /* CRuby: an unknown / truncated conversion is a hard error */
-      free(buf);
-      if (conv)
-        sp_raise_cls("ArgumentError", sp_sprintf("malformed format string - %%%c", conv));
-      else
-        sp_raise_cls("ArgumentError", "incomplete format specifier; use %% (double %) instead");
-      return "";
-    }
-    if (wn < 0) { free(wide); continue; }
-    if (out + (size_t)wn + 1 >= cap) { cap = ((out + wn) * 2) + 64; buf = (char *)realloc(buf, cap); }
-    memcpy(buf + out, wide ? wide : tmp, wn); out += wn;
-    free(wide);
-  }
-  buf[out] = 0;
-  char *r = sp_str_alloc(out); memcpy(r, buf, out); free(buf); if (anybin) sp_str_mark_binary(r); return r;
-}
+#define SP_FMT_LINKAGE
+#define SP_FMT_FN sp_str_format_polyarr
+#include "sp_format_polyarr.inc"
+#undef SP_FMT_FN
+#undef SP_FMT_LINKAGE
 
 /* A grouped redirection shares one open file description across its slots. */
 static int sp_process_redirect_slot(sp_RbVal key) {
@@ -3498,93 +3155,18 @@ const char *sp_PolyArray_join(sp_PolyArray *a, const char *sep) {
   return r;
 }
 
-sp_int sp_rbval_hash_key(sp_RbVal v) {
-  switch (v.tag) {
-    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
-      return (sp_int)v.v.i;
-    case SP_TAG_BIGINT:
-      return (sp_int)sp_bigint_to_int((sp_Bigint *)v.v.p);
-    case SP_TAG_ENCODING:
-      return v.v.s ? (sp_int)sp_str_hash(v.v.s) : 0;
-    /* A Class value keys by NAME, the way `==` on two of them compares: a
-       class box carries either a cls_id or a name, so hashing the box itself
-       made `h[Integer] = 1; h[Integer] = 2` two entries (and `group_by(&:class)`
-       one bucket per element). */
-    case SP_TAG_CLASS: {
-      const char *cn = sp_class_val_name(v);
-      return cn ? (sp_int)sp_str_hash(cn) : 0;
-    }
-    /* -0.0 and 0.0 are eql?, so they must hash alike: normalize the sign of
-       zero away before hashing the bits (#3651). */
-    case SP_TAG_FLT: { double f = v.v.f == 0.0 ? 0.0 : v.v.f;
-                       uint64_t b; memcpy(&b, &f, sizeof(b)); return (sp_int)b; }
-    case SP_TAG_OBJ:
+/* The Hash-key arms past the basic values (Bignum, Regexp, Proc, Method,
+   Rational, Time, the Ranges, Complex, OpenStruct, the program's objects),
+   reached through these pointers so that a program which installs a smaller
+   renderer (SP_POLY_BASIC) does not link the numeric tower for its keys. */
+sp_int (*sp_hash_key_x_fn)(sp_RbVal) = NULL;
+sp_bool (*sp_eql_key_x_fn)(sp_RbVal, sp_RbVal) = NULL;
+sp_int sp_rbval_hash_key_x(sp_RbVal v) {
+  if (v.tag == SP_TAG_BIGINT) return (sp_int)sp_bigint_to_int((sp_Bigint *)v.v.p);
+  if (v.tag != SP_TAG_OBJ) return 0;
       /* a Range of Times is eql? to another with the same ends */
       if (v.cls_id == SP_BUILTIN_TIME_RANGE && v.v.p) return sp_trange_hash((sp_TimeRange *)v.v.p);
       if (v.cls_id == SP_BUILTIN_OBJ_RANGE && v.v.p) return sp_orange_hash((sp_ObjRange *)v.v.p);
-      /* A shared-string handle is `==` to the immediate string with the same
-         bytes, so it has to hash alike or a Hash keyed by one misses the
-         other -- the same rule as the array kinds just below (#4279). */
-      if (sp_poly_is_strbuf(v)) { const char *hs = sp_poly_to_s(v);
-                                  return hs ? (sp_int)sp_str_hash(hs) : 0; }
-      /* Arrays hash by value across storage kinds: an IntArray [0, 0] and a
-         PolyArray [0, 0] (e.g. one built by Array#product) are `==` and must
-         hash alike to collide in a Hash, so hash each element through
-         sp_rbval_hash_key rather than the raw IntArray words (#2911). */
-      if (sp_poly_is_array_kind(v.cls_id)) {
-        /* unsigned accumulator: the rolling h*31+x is meant to wrap, but on a
-           signed type that is UB rather than wraparound -- and this is a
-           static shared between the archive and every generated TU, so
-           two copies compiled under different flags could disagree and a Hash
-           lookup would silently miss. Same rule as the Rational key below. */
-        sp_int n = sp_poly_length(v);
-        /* A container reached from inside itself contributes a fixed value and
-           stops, the way CRuby's rb_exec_recursive_outer answers. It replaces a
-           depth counter that gave up on the WHOLE walk once it was 24 deep, so
-           `a << a` hashed like [] at every level. */
-        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
-        /* Seeded with the length (CRuby's rb_hash_start(len)) rather than 0:
-           from 0 the rolling h*31+x gave [], [0] and [nil] one hash, and it is
-           the length that keeps `a << a` apart from []. The salt is CRuby's
-           per-type seed: without one an empty Array and an empty Hash both
-           start (and end) at 0 and hash alike. Both array kinds take the SAME
-           salt, so an IntArray [0, 0] still collides with the PolyArray the
-           same numbers were rebuilt as. */
-        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_ARRAY;
-        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
-        /* a typed array's elements hold nothing, so they hash as plain keys */
-        int flat = v.cls_id == SP_BUILTIN_INT_ARRAY || v.cls_id == SP_BUILTIN_FLT_ARRAY ||
-                   v.cls_id == SP_BUILTIN_STR_ARRAY || v.cls_id == SP_BUILTIN_SYM_ARRAY;
-        if (flat)
-          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_key(sp_poly_arr_get(v, i));
-        else
-          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_member(sp_poly_arr_get(v, i));
-        sp_poly_recur_pop(mark);
-        return (sp_int)h;
-      }
-      if (sp_poly_is_hash_kind(v.cls_id)) {
-        /* Hashes hash by content, and Hash#hash does not depend on insertion
-           order, so the per-entry terms are combined with a commutative
-           operation: two `==` hashes must agree, whatever order they were
-           built in. Unsigned for the same reason the array accumulator is. */
-        sp_int n = sp_poly_length(v);
-        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
-        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_HASH;  /* length + salt, as the array above */
-        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
-        for (sp_int i = 0; i < n; i++) {
-          sp_RbVal k, val;
-          sp_poly_hash_pair(v, i, &k, &val);
-          /* Mix each pair before combining: the combination has to be
-             commutative (Hash#hash ignores insertion order), and a plain
-             xor-then-sum let {a: 2, b: 2} and {a: 7, b: 7} collide. */
-          uint64_t t = ((uint64_t)sp_rbval_hash_member(k) * 0x9E3779B97F4A7C15ULL) +
-                       (uint64_t)sp_rbval_hash_member(val);
-          t ^= t >> 33; t *= 0xff51afd7ed558ccdULL; t ^= t >> 33;
-          h += t;
-        }
-        sp_poly_recur_pop(mark);
-        return (sp_int)h;
-      }
       /* two patterns with the same source are one Hash key, whichever way each
          was built (a literal or Regexp.new) (#3681) */
       if (v.cls_id == SP_BUILTIN_REGEX)
@@ -3698,38 +3280,10 @@ sp_int sp_rbval_hash_key(sp_RbVal v) {
         return oh;
       }
       return (sp_int)((uintptr_t)v.v.p);
-  }
-  return 0;
 }
-
-sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
-  if (sp_rbval_is_string(a) || sp_rbval_is_string(b)) {
-    const char *x = sp_rbval_string_bytes(a), *y = sp_rbval_string_bytes(b);
-    return x == y || (x && y && sp_str_cmp_bytes(x, y) == 0);
-  }
-  if (a.tag != b.tag) return FALSE;
-  switch (a.tag) {
-    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
-      return a.v.i == b.v.i;
-    case SP_TAG_BIGINT:
-      return sp_bigint_cmp((sp_Bigint *)a.v.p, (sp_Bigint *)b.v.p) == 0;
-    case SP_TAG_ENCODING:
-      if (a.v.s == b.v.s) return TRUE;
-      if (!a.v.s || !b.v.s) return FALSE;
-      return strcmp(a.v.s, b.v.s) == 0;
-    case SP_TAG_CLASS: {   /* by name, paired with the name-based hash above */
-      /* (the first name rooted while the second is built: sp_poly_eq_slow) */
-      const char *an = sp_class_val_name(a); SP_GC_ROOT_STR(an);
-      const char *bn = sp_class_val_name(b);
-      return (an && bn) ? strcmp(an, bn) == 0 : an == bn;
-    }
-    case SP_TAG_FLT:
-      /* a NaN is not == to itself, but CRuby's container lookups fall back on
-         identity, so the very same NaN is still found by its own key (#3650) */
-      if (a.v.f != a.v.f && b.v.f != b.v.f)
-        return memcmp(&a.v.f, &b.v.f, sizeof a.v.f) == 0;
-      return a.v.f == b.v.f;
-    case SP_TAG_OBJ:
+sp_bool sp_rbval_eql_key_x(sp_RbVal a, sp_RbVal b) {
+  if (a.tag == SP_TAG_BIGINT) return sp_bigint_cmp((sp_Bigint *)a.v.p, (sp_Bigint *)b.v.p) == 0;
+  if (a.tag != SP_TAG_OBJ || b.tag != SP_TAG_OBJ) return FALSE;
       /* a Range of Times is eql? to another with the same ends */
       if (a.cls_id == SP_BUILTIN_TIME_RANGE && b.cls_id == SP_BUILTIN_TIME_RANGE)
         return sp_trange_eq((sp_TimeRange *)a.v.p, (sp_TimeRange *)b.v.p);
@@ -3738,29 +3292,6 @@ sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
         const sp_ObjRange *ra = (const sp_ObjRange *)a.v.p, *rb = (const sp_ObjRange *)b.v.p;
         if (!ra || !rb) return ra == rb;
         return ra->excl == rb->excl && sp_rbval_eql_key(ra->first, rb->first) && sp_rbval_eql_key(ra->last, rb->last);
-      }
-      /* Arrays are eql across storage kinds and element-wise eql (so 1 and 1.0
-         stay distinct): an IntArray [0, 0] key and a PolyArray [0, 0] lookup
-         (e.g. one from Array#product) must collide, so this runs BEFORE the
-         cls_id inequality check below (their kinds differ). Also covers
-         same-kind PolyArray keys. Paired with the value-based array hash
-         above (#2911). */
-      if (sp_poly_is_array_kind(a.cls_id) && sp_poly_is_array_kind(b.cls_id)) {
-        if (a.v.p == b.v.p && a.cls_id == b.cls_id) return TRUE;
-        sp_int n = sp_poly_length(a);
-        if (n != sp_poly_length(b)) return FALSE;
-        /* The same pair guard sp_poly_eql carries: this is the eql? a Hash
-           LOOKUP runs, so `h = {a => 1}; h[b]` with two distinct arrays that
-           each hold themselves walks into the same pair for ever without it. */
-        if (sp_poly_recur_seen(SP_POLY_RECUR_EQ, a.v.p, b.v.p)) return TRUE;
-        {
-          int mark = sp_poly_recur_push(SP_POLY_RECUR_EQ, a.v.p, b.v.p);
-          sp_bool r = TRUE;
-          for (sp_int i = 0; r && i < n; i++)
-            r = sp_rbval_eql_key(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i));
-          sp_poly_recur_pop(mark);
-          return r;
-        }
       }
       /* Hashes likewise, across variants and value by value with eql?: paired
          with the content hash above, so a Hash key is found by an equal one. */
@@ -3817,6 +3348,156 @@ sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
         }
       }
       return FALSE;
+}
+sp_int sp_rbval_hash_key(sp_RbVal v) {
+  switch (v.tag) {
+    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
+      return (sp_int)v.v.i;
+    case SP_TAG_BIGINT:
+      return sp_hash_key_x_fn ? sp_hash_key_x_fn(v) : 0;
+    case SP_TAG_ENCODING:
+      return v.v.s ? (sp_int)sp_str_hash(v.v.s) : 0;
+    /* A Class value keys by NAME, the way `==` on two of them compares: a
+       class box carries either a cls_id or a name, so hashing the box itself
+       made `h[Integer] = 1; h[Integer] = 2` two entries (and `group_by(&:class)`
+       one bucket per element). */
+    case SP_TAG_CLASS: {
+      const char *cn = sp_class_val_name(v);
+      return cn ? (sp_int)sp_str_hash(cn) : 0;
+    }
+    /* -0.0 and 0.0 are eql?, so they must hash alike: normalize the sign of
+       zero away before hashing the bits (#3651). */
+    case SP_TAG_FLT: { double f = v.v.f == 0.0 ? 0.0 : v.v.f;
+                       uint64_t b; memcpy(&b, &f, sizeof(b)); return (sp_int)b; }
+    case SP_TAG_OBJ:
+      /* A shared-string handle is `==` to the immediate string with the same
+         bytes, so it has to hash alike or a Hash keyed by one misses the
+         other -- the same rule as the array kinds just below (#4279). */
+      /* (its bytes straight from the handle, as sp_poly_to_s answers them:
+         naming the generic renderer here kept it in every program that keys
+         a Hash by an untyped value) */
+      if (sp_poly_is_strbuf(v)) { const char *hs = v.v.p ? sp_String_cstr((sp_String *)v.v.p) : NULL;
+                                  return hs ? (sp_int)sp_str_hash(hs) : 0; }
+      /* Arrays hash by value across storage kinds: an IntArray [0, 0] and a
+         PolyArray [0, 0] (e.g. one built by Array#product) are `==` and must
+         hash alike to collide in a Hash, so hash each element through
+         sp_rbval_hash_key rather than the raw IntArray words (#2911). */
+      if (sp_poly_is_array_kind(v.cls_id)) {
+        /* unsigned accumulator: the rolling h*31+x is meant to wrap, but on a
+           signed type that is UB rather than wraparound -- and this is a
+           static shared between the archive and every generated TU, so
+           two copies compiled under different flags could disagree and a Hash
+           lookup would silently miss. Same rule as the Rational key below. */
+        sp_int n = sp_poly_length(v);
+        /* A container reached from inside itself contributes a fixed value and
+           stops, the way CRuby's rb_exec_recursive_outer answers. It replaces a
+           depth counter that gave up on the WHOLE walk once it was 24 deep, so
+           `a << a` hashed like [] at every level. */
+        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
+        /* Seeded with the length (CRuby's rb_hash_start(len)) rather than 0:
+           from 0 the rolling h*31+x gave [], [0] and [nil] one hash, and it is
+           the length that keeps `a << a` apart from []. The salt is CRuby's
+           per-type seed: without one an empty Array and an empty Hash both
+           start (and end) at 0 and hash alike. Both array kinds take the SAME
+           salt, so an IntArray [0, 0] still collides with the PolyArray the
+           same numbers were rebuilt as. */
+        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_ARRAY;
+        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
+        /* a typed array's elements hold nothing, so they hash as plain keys */
+        int flat = v.cls_id == SP_BUILTIN_INT_ARRAY || v.cls_id == SP_BUILTIN_FLT_ARRAY ||
+                   v.cls_id == SP_BUILTIN_STR_ARRAY || v.cls_id == SP_BUILTIN_SYM_ARRAY;
+        if (flat)
+          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_key(sp_poly_arr_get(v, i));
+        else
+          for (sp_int i = 0; i < n; i++) h = (h * 31) + (uint64_t)sp_rbval_hash_member(sp_poly_arr_get(v, i));
+        sp_poly_recur_pop(mark);
+        return (sp_int)h;
+      }
+      if (sp_poly_is_hash_kind(v.cls_id)) {
+        /* Hashes hash by content, and Hash#hash does not depend on insertion
+           order, so the per-entry terms are combined with a commutative
+           operation: two `==` hashes must agree, whatever order they were
+           built in. Unsigned for the same reason the array accumulator is. */
+        sp_int n = sp_poly_length(v);
+        if (sp_poly_recur_seen(SP_POLY_RECUR_HASH, v.v.p, NULL)) { sp_poly_recur_hash_cycles++; return SP_POLY_RECUR_HASH_VALUE; }
+        uint64_t h = (uint64_t)n ^ SP_HASH_SEED_HASH;  /* length + salt, as the array above */
+        int mark = sp_poly_recur_push(SP_POLY_RECUR_HASH, v.v.p, NULL);
+        for (sp_int i = 0; i < n; i++) {
+          sp_RbVal k, val;
+          sp_poly_hash_pair(v, i, &k, &val);
+          /* Mix each pair before combining: the combination has to be
+             commutative (Hash#hash ignores insertion order), and a plain
+             xor-then-sum let {a: 2, b: 2} and {a: 7, b: 7} collide. */
+          uint64_t t = ((uint64_t)sp_rbval_hash_member(k) * 0x9E3779B97F4A7C15ULL) +
+                       (uint64_t)sp_rbval_hash_member(val);
+          t ^= t >> 33; t *= 0xff51afd7ed558ccdULL; t ^= t >> 33;
+          h += t;
+        }
+        sp_poly_recur_pop(mark);
+        return (sp_int)h;
+      }
+      /* the other builtins and the program's objects: sp_rbval_hash_key_x,
+         which a program holding such values installs (the generic render
+         hooks' constructor in lib/spinel_rt.h), so this one names no tower */
+      return sp_hash_key_x_fn ? sp_hash_key_x_fn(v) : (sp_int)((uintptr_t)v.v.p);
+  }
+  return 0;
+}
+
+sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b) {
+  if (sp_rbval_is_string(a) || sp_rbval_is_string(b)) {
+    const char *x = sp_rbval_string_bytes(a), *y = sp_rbval_string_bytes(b);
+    return x == y || (x && y && sp_str_cmp_bytes(x, y) == 0);
+  }
+  if (a.tag != b.tag) return FALSE;
+  switch (a.tag) {
+    case SP_TAG_INT: case SP_TAG_BOOL: case SP_TAG_NIL: case SP_TAG_SYM:
+      return a.v.i == b.v.i;
+    case SP_TAG_BIGINT:
+      return sp_eql_key_x_fn ? sp_eql_key_x_fn(a, b) : FALSE;
+    case SP_TAG_ENCODING:
+      if (a.v.s == b.v.s) return TRUE;
+      if (!a.v.s || !b.v.s) return FALSE;
+      return strcmp(a.v.s, b.v.s) == 0;
+    case SP_TAG_CLASS: {   /* by name, paired with the name-based hash above */
+      /* (the first name rooted while the second is built: sp_poly_eq_slow) */
+      const char *an = sp_class_val_name(a); SP_GC_ROOT_STR(an);
+      const char *bn = sp_class_val_name(b);
+      return (an && bn) ? strcmp(an, bn) == 0 : an == bn;
+    }
+    case SP_TAG_FLT:
+      /* a NaN is not == to itself, but CRuby's container lookups fall back on
+         identity, so the very same NaN is still found by its own key (#3650) */
+      if (a.v.f != a.v.f && b.v.f != b.v.f)
+        return memcmp(&a.v.f, &b.v.f, sizeof a.v.f) == 0;
+      return a.v.f == b.v.f;
+    case SP_TAG_OBJ:
+      /* Arrays are eql across storage kinds and element-wise eql (so 1 and 1.0
+         stay distinct): an IntArray [0, 0] key and a PolyArray [0, 0] lookup
+         (e.g. one from Array#product) must collide, so this runs BEFORE the
+         cls_id inequality check below (their kinds differ). Also covers
+         same-kind PolyArray keys. Paired with the value-based array hash
+         above (#2911). */
+      if (sp_poly_is_array_kind(a.cls_id) && sp_poly_is_array_kind(b.cls_id)) {
+        if (a.v.p == b.v.p && a.cls_id == b.cls_id) return TRUE;
+        sp_int n = sp_poly_length(a);
+        if (n != sp_poly_length(b)) return FALSE;
+        /* The same pair guard sp_poly_eql carries: this is the eql? a Hash
+           LOOKUP runs, so `h = {a => 1}; h[b]` with two distinct arrays that
+           each hold themselves walks into the same pair for ever without it. */
+        if (sp_poly_recur_seen(SP_POLY_RECUR_EQ, a.v.p, b.v.p)) return TRUE;
+        {
+          int mark = sp_poly_recur_push(SP_POLY_RECUR_EQ, a.v.p, b.v.p);
+          sp_bool r = TRUE;
+          for (sp_int i = 0; r && i < n; i++)
+            r = sp_rbval_eql_key(sp_poly_arr_get(a, i), sp_poly_arr_get(b, i));
+          sp_poly_recur_pop(mark);
+          return r;
+        }
+      }
+      /* Hashes, the other builtins and the program's objects:
+         sp_rbval_eql_key_x (see sp_rbval_hash_key) */
+      return sp_eql_key_x_fn ? sp_eql_key_x_fn(a, b) : a.v.p == b.v.p;
   }
   return FALSE;
 }
