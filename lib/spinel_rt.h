@@ -1931,6 +1931,8 @@ static sp_bool sp_basic_eq_slow(sp_RbVal a, sp_RbVal b);
 #define sp_poly_eq_slow(a, b) sp_basic_eq_slow(a, b)
 static const char *sp_basic_format_polyarr(const char *fmt, sp_PolyArray *a);
 #define sp_str_format_polyarr(f, a) sp_basic_format_polyarr(f, a)
+static const char *sp_basic_format_polyarr_nf(const char *fmt, sp_PolyArray *a);
+#define sp_str_format_polyarr_nf(f, a) sp_basic_format_polyarr_nf(f, a)
 static sp_bool sp_basic_eql_key(sp_RbVal a, sp_RbVal b);
 static sp_RbVal sp_basic_get_sym(sp_RbVal v, sp_sym key);
 #define sp_poly_get_sym(v, k) sp_basic_get_sym(v, k)
@@ -8659,6 +8661,9 @@ static void sp_splat_p(sp_RbVal a) {
    (lib/sp_poly_cold.c: a few hundred lines a generated unit compiled for any
    format call with boxed arguments) */
 const char *sp_str_format_polyarr(const char *fmt, sp_PolyArray *a);
+/* the same where the format is a literal with no float conversion
+   (lib/sp_format_nf.c): no float parser or printer in the link */
+const char *sp_str_format_polyarr_nf(const char *fmt, sp_PolyArray *a);
 /* `fmt % args` where the format arrived boxed (a Fiber#resume value, a
    container read): the same format the typed String path runs. A non-Array
    operand is the one-element list, per String#%. Without this the String fell
@@ -13858,6 +13863,11 @@ static SP_NORETURN sp_ofloat sp_basic_no_obj_f(void) { sp_raise_cls("TypeError",
 #define SP_FMT_FN sp_basic_format_polyarr
 #include "sp_format_polyarr.inc"
 #undef SP_FMT_FN
+#define SP_FMT_NO_FLOAT 1
+#define SP_FMT_FN sp_basic_format_polyarr_nf
+#include "sp_format_polyarr.inc"
+#undef SP_FMT_FN
+#undef SP_FMT_NO_FLOAT
 #undef SP_FMT_LINKAGE
 #undef sp_bigint_to_s_base
 #undef sp_fmt_binary_big

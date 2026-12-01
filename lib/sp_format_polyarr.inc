@@ -237,6 +237,10 @@ else {
       }
       }
     }
+/* (SP_FMT_NO_FLOAT: the _nf copy, chosen at a call site whose literal format
+   has no float conversion, so this arm and the float parser and printer it
+   names stay out of the link) */
+#ifndef SP_FMT_NO_FLOAT
 else if (conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' ||
          conv == 'a' || conv == 'A') {
       double dv = 0;
@@ -267,6 +271,7 @@ else if (conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G'
         else wn = (int)sizeof(tmp) - 1;
       }
     }
+#endif
 else if (conv == 's' || conv == 'p') {
       /* %s is to_s, %p is inspect -- for every tag (symbols, arrays, hashes,
          booleans, user objects), not just the scalar three. Hash/Array to_s
