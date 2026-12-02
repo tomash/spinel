@@ -764,6 +764,11 @@ static const char *sp_poly_to_s_impl(sp_RbVal v, size_t *length)
         /* Process::Status#to_s, as the typed arm renders it ("pid N exit 3"):
            a boxed one (an interpolation, String(), a join) fell through to "" */
         case SP_BUILTIN_PROCESS_STATUS: return sp_process_status_str((sp_ProcessStatus *)v.v.p, 0);
+        /* Addrinfo#to_s is its packed sockaddr, as the typed arm answers */
+        case SP_BUILTIN_ADDRINFO: {
+          extern const char *sp_addrinfo_to_sockaddr(sp_Addrinfo *a);
+          return sp_display_counted_bytes(sp_addrinfo_to_sockaddr((sp_Addrinfo *)v.v.p), length);
+        }
         case SP_BUILTIN_TIME_RANGE: return sp_trange_to_s((sp_TimeRange *)v.v.p);
         case SP_BUILTIN_OBJ_RANGE: return sp_orange_to_s((sp_ObjRange *)v.v.p);
         case SP_BUILTIN_FIBER: return sp_Fiber_inspect((sp_Fiber *)v.v.p);
@@ -1152,6 +1157,9 @@ const char *sp_poly_inspect(sp_RbVal v)
         /* Process::Status#inspect ("#<Process::Status: pid N exit 3>"): a boxed
            one (an element of an Array) showed the address below */
         case SP_BUILTIN_PROCESS_STATUS: return sp_process_status_str((sp_ProcessStatus *)v.v.p, 1);
+        /* #<Addrinfo: 127.0.0.1:53 UDP>, as the typed inspect renders it: a
+           boxed one (an element of recvfrom's pair) showed the address below */
+        case SP_BUILTIN_ADDRINFO: return sp_addrinfo_inspect((sp_Addrinfo *)v.v.p);
         default:
           /* a user object: the generated per-class ivar walk renders
              #<Name:0x... @a=..., ...> like CRuby's default inspect */
@@ -2011,375 +2019,11 @@ const char *sp_pm_len_msg(sp_RbVal arr, sp_int want, int at_least) {
 }
 
 /* format(*args) with boxed arguments (spinel_rt.h) */
-const char *sp_str_format_polyarr(const char *fmt, sp_PolyArray *a) {
-  /* a %p or %s formats by inspect / to_s, which allocate: a list the call
-     made for this (an Array of Floats boxed for it) was freed partway */
-  SP_GC_ROOT_STR(fmt); SP_GC_ROOT(a);
-  /* the format's bytes, a NUL among them: CRuby copies one like any other
-     byte, where reading it as a C string ended the format there */
-  size_t flen = sp_str_byte_len(fmt);
-  const char *pend = fmt + flen;
-  size_t cap = flen + 64;
-  char *buf = (char *)malloc(cap);
-  if (!buf) { perror("malloc"); exit(1); }
-  size_t out = 0; sp_int idx = 0; const char *p = fmt;
-  int anybin = 0;   /* a BINARY %s argument makes the result BINARY, as CRuby's format does */
-  /* CRuby refuses to mix numbered (%1$s), sequential (%s) and named (%<a>d)
-     references in one format string (#3723) */
-  sp_bool used_numbered = FALSE, used_sequential = FALSE, used_named = FALSE;
-  sp_RbVal named_v = sp_box_nil(); SP_GC_ROOT_RBVAL(named_v);
-  while (p < pend) {
-    if (*p != '%') {
-      if (out + 1 >= cap) { cap = cap * 2; buf = (char *)realloc(buf, cap); }
-      buf[out++] = *p++; continue;
-    }
-    if (p[1] == '%') {
-      if (out + 1 >= cap) { cap = cap * 2; buf = (char *)realloc(buf, cap); }
-      buf[out++] = '%'; p += 2; continue;
-    }
-    char spec[64]; size_t sl = 0; spec[sl++] = *p++;
-    sp_bool this_numbered = FALSE;
-    /* positional argument reference: %N$conv selects the Nth (1-based) arg */
-    {
-      const char *q = p; sp_int argnum = 0; sp_bool overflow = FALSE;
-      while (*q >= '0' && *q <= '9') {
-        if (sp_int_mul_overflow_p(argnum, 10, &argnum) ||
-            sp_int_add_overflow_p(argnum, *q - '0', &argnum)) { overflow = TRUE; break; }
-        q++;
-      }
-      if (!overflow && argnum > 0 && *q == '$') {
-        idx = argnum - 1; p = q + 1;
-        if (used_sequential || used_named) { free(buf); sp_raise_cls("ArgumentError", "numbered(1) after unnumbered(1)"); }
-        used_numbered = TRUE; this_numbered = TRUE;
-      }
-    }
-    /* %<name>conv / %{name}: named reference into the format's hash argument,
-       which may stand anywhere among the flags and width (`%-5<s>s`,
-       `%0<n>5d`). %<name> substitutes the value for the conversion that
-       follows; %{name} is the conversion itself, the value's to_s, padded as
-       a %s when flags came before it. */
-    named_v = sp_box_nil();
-    sp_bool have_named = FALSE, brace_named = FALSE;
-    while (p < pend && sl < sizeof(spec) - 8) {
-      char c = *p;
-      if (c == '*') {
-        /* dynamic width / precision: the next positional argument supplies the
-           number (a negative width left-justifies, like printf) */
-        /* `*N$` takes the Nth argument (1-based), as a numbered reference */
-        sp_int wpos = 0; const char *wq = p + 1;
-        while (wq < pend && *wq >= '0' && *wq <= '9' && wpos < 100000000) wpos = wpos * 10 + (*wq++ - '0');
-        sp_RbVal wv;
-        /* (numbered and unnumbered references do not mix, CRuby's messages) */
-        if (wpos > 0 && wq < pend && *wq == '$') {
-          if (used_sequential) { free(buf); sp_raise_cls("ArgumentError", sp_sprintf("numbered(%lld) after unnumbered(%lld)", (long long)wpos, (long long)idx)); }
-          if (wpos > a->len) { free(buf); sp_raise_cls("ArgumentError", "too few arguments"); }
-          wv = a->data[wpos - 1];
-          used_numbered = TRUE;
-          p = wq;   /* (at the `$`, which the p++ below steps past) */
-        }
-        else {
-          if (used_numbered) { free(buf); sp_raise_cls("ArgumentError", sp_sprintf("unnumbered(%lld) mixed with numbered", (long long)idx + 1)); }
-          if (idx >= a->len) { free(buf); sp_raise_cls("ArgumentError", "too few arguments"); }
-          wv = a->data[idx]; idx++;
-          used_sequential = TRUE;
-        }
-        if (wv.tag == SP_TAG_FLT && !(wv.v.f >= (sp_float)INTPTR_MIN && wv.v.f < -(sp_float)INTPTR_MIN)) {
-          free(buf); sp_float_arg_check(wv.v.f);
-        }
-        long long wnum = (wv.tag == SP_TAG_INT) ? (long long)wv.v.i
-                       : (wv.tag == SP_TAG_FLT) ? (long long)wv.v.f : 0;
-        /* an Integer past what a C int holds is CRuby's RangeError, not a size */
-        if (wv.tag == SP_TAG_INT && (wnum > INT32_MAX || wnum < INT32_MIN)) {
-          free(buf);
-          sp_raise_cls("RangeError", sp_sprintf("integer %lld too %s to convert to 'int'",
-                                                wnum, wnum < 0 ? "small" : "big"));
-        }
-        /* a negative PRECISION is ignored (a negative width left-justifies) */
-        if (wnum < 0 && sl > 0 && spec[sl - 1] == '.') { sl--; p++; continue; }
-        char wbuf[24]; int wl = snprintf(wbuf, sizeof wbuf, "%lld", wnum);
-        if (sl + (size_t)wl < sizeof(spec) - 8) { memcpy(spec + sl, wbuf, (size_t)wl); sl += (size_t)wl; }
-        p++;
-      }
-      else if (c == '-' || c == '+' || c == ' ' || c == '#' || c == '0' || c == '.' || (c >= '0' && c <= '9')) { spec[sl++] = c; p++; }
-      else if ((c == '<' || c == '{') && !have_named) {
-        char nclose = (c == '<') ? '>' : '}';
-        char nm[64]; size_t nl = 0; const char *q = p + 1;
-        while (*q && *q != nclose && nl < sizeof nm - 1) nm[nl++] = *q++;
-        nm[nl] = 0;
-        if (*q != nclose) break;
-        p = q + 1;
-        if (used_numbered || used_sequential) { free(buf); sp_raise_cls("ArgumentError", sp_sprintf("named%c%s%c after unnumbered(1)", c, nm, nclose)); }
-        named_v = sp_fmt_named_ref(a, nm, nclose, buf);
-        have_named = TRUE;
-        used_named = TRUE;
-        if (nclose == '}') { brace_named = TRUE; break; }
-      }
-      else break;
-    }
-    if (brace_named && sl == 0) {
-      const char *sv2 = sp_poly_to_s(named_v);
-      size_t svl = sv2 ? strlen(sv2) : 0;
-      if (out + svl + 1 >= cap) { cap = (out + svl) * 2 + 64; buf = (char *)realloc(buf, cap); }
-      if (svl) memcpy(buf + out, sv2, svl);
-      out += svl;
-      continue;
-    }
-    /* a trailing bare `%` is a malformed format, not a literal (#3723) */
-    if (!brace_named && p >= pend) { free(buf); sp_raise_cls("ArgumentError", "incomplete format specifier; use %% (double %) instead"); }
-    char conv = brace_named ? 's' : *p++; spec[sl++] = conv;
-    /* Ruby's %u is %d: it prints a negative as -N rather than wrapping */
-    if (conv == 'u') { conv = 'd'; spec[sl - 1] = 'd'; }
-    char fmt_use[80];
-    if (conv == 'd' || conv == 'i') {
-      memcpy(fmt_use, spec, sl - 1);
-      fmt_use[sl - 1] = 'l'; fmt_use[sl] = 'l'; fmt_use[sl + 1] = conv; fmt_use[sl + 2] = 0;
-    }
-else {
-      memcpy(fmt_use, spec, sl); fmt_use[sl] = 0;
-    }
-    char tmp[256]; int wn = 0;
-    char *wide = NULL;   /* a field longer than tmp, formatted again into the heap */
-    sp_RbVal v;
-    if (have_named) v = named_v;
-    else {
-      /* CRuby raises rather than padding a missing argument with nil/0 */
-      if (idx >= a->len) { free(buf); sp_raise_cls("ArgumentError", "too few arguments"); }
-      if (!this_numbered) {
-        if (used_named) { free(buf); sp_raise_cls("ArgumentError", "unnumbered(1) mixed with named"); }
-        if (used_numbered) { free(buf); sp_raise_cls("ArgumentError", "unnumbered(1) mixed with numbered"); }
-        used_sequential = TRUE;
-      }
-      v = a->data[idx]; idx++;
-    }
-    const char *text = sp_rbval_string_bytes(v);
-    if (conv == 'd' || conv == 'i' || conv == 'x' || conv == 'X' || conv == 'o' ||
-        conv == 'b' || conv == 'B') {
-      long long lv = 0;
-      /* A BIGNUM does not fit the long long the conversions below format, and
-         truncating it printed 0 for every value past 64 bits. Render its own
-         digits in the requested base and pass them through the spec as a
-         string, which keeps the width and left-justify flags (#4010). */
-      if (v.tag == SP_TAG_BIGINT && v.v.p) {
-        sp_int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o') ? 8
-                    : (conv == 'b' || conv == 'B') ? 2 : 10;
-        const char *bs = sp_bigint_to_s_base((sp_Bigint *)v.v.p, base);
-        if (!bs) bs = "0";
-        /* a non-decimal base goes through the binary formatter: a negative
-           one is shown as its two's complement, as an Integer's is */
-        if (base != 10) {
-          wn = sp_fmt_binary_big(spec, sl, conv, bs, tmp, sizeof(tmp));
-          for (size_t wsz = sizeof(tmp) * 2; wn >= (int)(wsz / 2) && wsz <= ((size_t)1 << 30); wsz *= 2) {
-            char *w2 = (char *)realloc(wide, wsz);
-            if (!w2) { wn = (int)sizeof(tmp); free(wide); wide = NULL; break; }
-            wide = w2;
-            wn = sp_fmt_binary_big(spec, sl, conv, bs, wide, wsz);
-          }
-        }
-        else {
-        /* The sign and base flags belong to the digits, not to the %s that
-           carries the width: compose them in, then keep only the width and
-           left-justify flags in the spec printf sees. */
-        int neg_b = bs[0] == '-';
-        char pre[8]; int pl = 0;
-        if (!neg_b) for (int fi = 1; fi < sl - 1; fi++) {
-          if (spec[fi] == '+') { pre[pl++] = '+'; break; }
-          if (spec[fi] == ' ') { pre[pl++] = ' '; break; }
-          if (spec[fi] != '-' && spec[fi] != '#' && spec[fi] != '0') break;
-        }
-        for (int fi = 1; fi < sl - 1; fi++) {
-          if (spec[fi] == '#') {
-            if (base == 16) { pre[pl++] = '0'; pre[pl++] = (conv == 'X') ? 'X' : 'x'; }
-            else if (base == 8) pre[pl++] = '0';
-            else if (base == 2) { pre[pl++] = '0'; pre[pl++] = (conv == 'B') ? 'B' : 'b'; }
-            break;
-          }
-          if (spec[fi] < '0' || spec[fi] > '9') continue;
-          break;
-        }
-        pre[pl] = 0;
-        char digits[512];
-        snprintf(digits, sizeof digits, "%s%s%s", neg_b ? "-" : "", pre, bs + (neg_b ? 1 : 0));
-        char bfmt[80]; int bl = 0;
-        bfmt[bl++] = '%';
-        for (int fi = 1; fi < sl - 1; fi++)
-          if (spec[fi] == '-' || (spec[fi] >= '0' && spec[fi] <= '9' && !(bl == 1 && spec[fi] == '0')))
-            bfmt[bl++] = spec[fi];
-        bfmt[bl++] = 's'; bfmt[bl] = 0;
-        wn = snprintf(tmp, sizeof(tmp), bfmt, digits);
-        if (wn >= (int)sizeof(tmp) && (wide = (char *)malloc((size_t)wn + 1)) != NULL)
-          snprintf(wide, (size_t)wn + 1, bfmt, digits);
-        else if (wn >= (int)sizeof(tmp)) wn = (int)sizeof(tmp) - 1;
-        if (conv == 'X') for (char *q = wide ? wide : tmp; *q; q++) if (*q >= 'a' && *q <= 'f') *q -= 32;
-        }
-      }
-      else {
-      if (v.tag == SP_TAG_FLT && !(v.v.f >= (sp_float)INTPTR_MIN && v.v.f < -(sp_float)INTPTR_MIN)) {
-        free(buf); (void)sp_float_to_i_checked(v.v.f);
-      }
-      if (v.tag == SP_TAG_INT) lv = (long long)v.v.i;
-      else if (v.tag == SP_TAG_FLT) lv = (long long)v.v.f;
-      /* a String argument converts the way Integer() does, so unparseable text
-         is an ArgumentError rather than a silent zero (#3554) */
-      else if (text) lv = (long long)sp_str_to_i_strict(text);
-      /* Anything else is not a number at all, and formatting it as 0 was a
-         quiet wrong answer where CRuby refuses (#4010). Same wording and same
-         value spelling as Integer() uses. */
-      else { free(buf); sp_raise_cls("TypeError", sp_sprintf("can't convert %s into Integer", sp_convert_src_name(v))); }
-      /* the non-decimal bases go through our own formatter: C's printf drops
-         the '+' and ' ' flags on them and has no two's-complement form */
-      if (conv == 'd' || conv == 'i') {
-        wn = snprintf(tmp, sizeof(tmp), fmt_use, lv);
-        if (wn >= (int)sizeof(tmp) && (wide = (char *)malloc((size_t)wn + 1)) != NULL)
-          snprintf(wide, (size_t)wn + 1, fmt_use, lv);
-        else if (wn >= (int)sizeof(tmp)) wn = (int)sizeof(tmp) - 1;
-      }
-      else {
-        wn = sp_fmt_binary(spec, sl, conv, lv, tmp, sizeof(tmp));
-        /* it stops at the buffer's end: a wider field is formatted again */
-        for (size_t wsz = sizeof(tmp) * 2; wn >= (int)(wsz / 2) && wsz <= ((size_t)1 << 30); wsz *= 2) {
-          char *w2 = (char *)realloc(wide, wsz);
-          if (!w2) { wn = (int)sizeof(tmp); free(wide); wide = NULL; break; }
-          wide = w2;
-          wn = sp_fmt_binary(spec, sl, conv, lv, wide, wsz);
-        }
-      }
-      }
-    }
-else if (conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' ||
-         conv == 'a' || conv == 'A') {
-      double dv = 0;
-      if (v.tag == SP_TAG_FLT) dv = v.v.f;
-      else if (v.tag == SP_TAG_INT) dv = (double)v.v.i;
-      else if (sp_poly_is_rational(v)) dv = sp_poly_to_f_with_rational(v);
-      else if (v.tag == SP_TAG_BIGINT) dv = sp_poly_to_f(v);
-      /* a String converts the way Float() does; anything else is not a number
-         and CRuby refuses rather than formatting a zero (#4010) */
-      else if (sp_rbval_is_string(v)) dv = (double)sp_str_to_f_strict(text ? text : sp_str_empty);
-      /* a user object converts through its #to_f, which may allocate */
-      else if (sp_poly_is_user_obj(v)) {
-        SP_GC_ROOT(a); SP_GC_ROOT_STR(fmt);
-        dv = sp_poly_Float_ex(v, 1).v;
-      }
-      else { free(buf); sp_raise_cls("TypeError", sp_sprintf("can't convert %s into Float", sp_convert_src_name(v))); }
-      /* Ruby prints non-finite floats as Inf/-Inf/NaN (C printf lowercases) */
-      if (!isfinite(dv)) {
-        /* the spec's flags and width apply as CRuby's do: `+` or a space signs
-           Inf and NaN, `-` pads on the right, a width pads with spaces (the 0
-           flag pads with spaces too) */
-        int plus = 0, space = 0, left = 0, width = 0;
-        const char *q = strchr(fmt_use, '%');
-        if (q) {
-          q++;
-          for (; *q == '+' || *q == '-' || *q == ' ' || *q == '0' || *q == '#'; q++) {
-            if (*q == '+') plus = 1;
-            else if (*q == ' ') space = 1;
-            else if (*q == '-') left = 1;
-          }
-          while (*q >= '0' && *q <= '9' && width < 100000) width = width * 10 + (*q++ - '0');
-        }
-        const char *word = isnan(dv) ? "NaN" : "Inf";
-        const char *sign = (!isnan(dv) && dv < 0) ? "-" : plus ? "+" : space ? " " : "";
-        int bodyn = (int)(strlen(sign) + 3);
-        int pad = width > bodyn ? width - bodyn : 0;
-        if (pad > (int)sizeof(tmp) - 8) pad = (int)sizeof(tmp) - 8;
-        wn = snprintf(tmp, sizeof(tmp), "%*s%s%s%*s", left ? 0 : pad, "", sign, word, left ? pad : 0, "");
-      }
-      /* pinned "C" locale so the decimal point is always '.', not the process
-         locale's separator (the printf field/flag machinery stays libc's) */
-      else wn = sp_snprintf_ruby_float(tmp, sizeof(tmp), fmt_use, dv);
-      /* `%.2f` of 1e300 is over 300 characters: snprintf answered the full
-         length and tmp held only its first 255, and the copy below read past
-         it (DBL_MAX printed stack bytes) */
-      if (wn >= (int)sizeof(tmp) && isfinite(dv)) {
-        wide = (char *)malloc((size_t)wn + 1);
-        if (wide) sp_snprintf_ruby_float(wide, (size_t)wn + 1, fmt_use, dv);
-        else wn = (int)sizeof(tmp) - 1;
-      }
-    }
-else if (conv == 's' || conv == 'p') {
-      /* %s is to_s, %p is inspect -- for every tag (symbols, arrays, hashes,
-         booleans, user objects), not just the scalar three. Hash/Array to_s
-         is its inspect, which sp_poly_to_s already returns. %p is the same
-         conversion over the inspect text (C's %p is a pointer). */
-      const char *sv = (conv == 's') ? sp_poly_to_s(v) : sp_poly_inspect(v);
-      if (!sv) sv = "";
-      if (conv == 's' && sp_str_is_binary(sv)) anybin = 1;
-      /* The field is composed by hand: snprintf's %s counts BYTES, so a width
-         or a precision fell in the middle of a multibyte character (`%.1s` of
-         "日本" cut it in half, `%-6s` padded it by its byte count), it stops at
-         an embedded NUL, and a field wider than the 256-byte buffer it wrote
-         into was copied out of that buffer whole. CRuby's width and precision
-         count characters, as String#length does; the value's length in bytes
-         is its own (an embedded NUL is a byte of the string, #4632). The '0',
-         '+', ' ' and '#' flags mean nothing to a String. */
-      size_t svl = sp_str_byte_len(sv);
-      int left = 0, width = 0, prec = -1, in_prec = 0;
-      for (size_t fi = 1; fi + 1 < sl; fi++) {
-        char fc = spec[fi];
-        if (fc == '-') left = 1;
-        else if (fc == '.') { in_prec = 1; prec = 0; }
-        else if (fc >= '0' && fc <= '9') {
-          int *np = in_prec ? &prec : &width;
-          if (*np > (INT32_MAX - (fc - '0')) / 10) {
-            free(buf);
-            sp_raise_cls("ArgumentError", in_prec ? "precision too big" : "width too big");
-          }
-          *np = *np * 10 + (fc - '0');
-        }
-      }
-      sp_int nch = sp_str_length(sv);
-      if (prec >= 0 && prec < nch) { svl = sp_utf8_byte_offset(sv, prec); nch = prec; }
-      size_t pad = (sp_int)width > nch ? (size_t)((sp_int)width - nch) : 0;
-      if (out + svl + pad + 1 >= cap) { cap = (out + svl + pad) * 2 + 64; buf = (char *)realloc(buf, cap); }
-      if (!left) { memset(buf + out, ' ', pad); out += pad; }
-      memcpy(buf + out, sv, svl); out += svl;
-      if (left) { memset(buf + out, ' ', pad); out += pad; }
-      continue;
-    }
-else if (conv == 'c') {
-      /* an Integer is a codepoint (UTF-8 encoded), a String contributes its
-         first whole character -- not a single truncated byte (#3083) */
-      char cbuf[8]; int clen = 0;
-      if (v.tag == SP_TAG_INT) clen = sp_utf8_encode((uint32_t)v.v.i, cbuf);
-      else if (text && text[0]) {
-        clen = sp_utf8_advance(text);
-        if (clen > 8) clen = 8;
-        memcpy(cbuf, text, (size_t)clen);
-      }
-      /* the character occupies one column; honor a width and the '-' flag */
-      int left = 0, width = 0;
-      for (size_t fi = 1; fi + 1 < sl; fi++) {
-        char fc = spec[fi];
-        if (fc == '-') left = 1;
-        else if (fc >= '0' && fc <= '9') width = width * 10 + (fc - '0');
-      }
-      int pad = width > 1 ? width - 1 : 0;
-      if ((size_t)(clen + pad) >= sizeof(tmp)) pad = (int)sizeof(tmp) - clen - 1;
-      if (pad < 0) pad = 0;
-      int o2 = 0;
-      if (!left) for (int i = 0; i < pad; i++) tmp[o2++] = ' ';
-      memcpy(tmp + o2, cbuf, (size_t)clen); o2 += clen;
-      if (left) for (int i = 0; i < pad; i++) tmp[o2++] = ' ';
-      tmp[o2] = 0;
-      wn = o2;
-    }
-else {
-      /* CRuby: an unknown / truncated conversion is a hard error */
-      free(buf);
-      if (conv)
-        sp_raise_cls("ArgumentError", sp_sprintf("malformed format string - %%%c", conv));
-      else
-        sp_raise_cls("ArgumentError", "incomplete format specifier; use %% (double %) instead");
-      return "";
-    }
-    if (wn < 0) { free(wide); continue; }
-    if (out + (size_t)wn + 1 >= cap) { cap = ((out + wn) * 2) + 64; buf = (char *)realloc(buf, cap); }
-    memcpy(buf + out, wide ? wide : tmp, wn); out += wn;
-    free(wide);
-  }
-  buf[out] = 0;
-  char *r = sp_str_alloc(out); memcpy(r, buf, out); free(buf); if (anybin) sp_str_mark_binary(r); return r;
-}
+#define SP_FMT_LINKAGE
+#define SP_FMT_FN sp_str_format_polyarr
+#include "sp_format_polyarr.inc"
+#undef SP_FMT_FN
+#undef SP_FMT_LINKAGE
 
 /* A grouped redirection shares one open file description across its slots. */
 static int sp_process_redirect_slot(sp_RbVal key) {
@@ -7505,15 +7149,24 @@ sp_RbVal sp_poly_dig_n(sp_RbVal recv, sp_int n, const sp_RbVal *keys) {
      RECEIVER has no dig (#4485) */
   /* nor has any other receiver that cannot be dug: the call's NoMethodError,
      with the keys as its args (the TypeError below is a step's) */
+  { sp_RbVal r; if (n > 0 && sp_poly_user_dig(recv, n, keys, &r)) return r; }
   if (!sp_poly_dig_recv_ok(recv)) sp_raise_nomethod(sp_nomethod_msg_args("dig", recv, n, (sp_RbVal *)keys));
   if (n == 0) sp_raise_arity(0, 1, -1, NULL);
   sp_poly_coll_chk(recv, "dig");
-  sp_RbVal cur = recv;
+  return sp_poly_dig_from(sp_poly_dig_index(recv, keys[0]), n - 1, keys + 1);
+}
+
+sp_RbVal sp_poly_dig_from(sp_RbVal cur, sp_int n, const sp_RbVal *keys) {
+  SP_GC_ROOT_RBVAL(cur);
+  SP_GC_SAVE();
+  for (sp_int i = 0; i < n; i++) _sp_gc_root_push((void **)((uintptr_t)&keys[i] | (uintptr_t)1));
   for (sp_int i = 0; i < n; i++) {
     if (cur.tag == SP_TAG_NIL) return cur;
+    { sp_RbVal r; if (sp_poly_user_dig(cur, n - i, keys + i, &r)) return r; }
     /* a step onto something that cannot be dug is a TypeError naming the
-       class, not a quiet nil: only nil short-circuits (#3567) */
-    if (!sp_poly_diggable(cur))
+       class, not a quiet nil: only nil short-circuits (#3567); a program
+       object digs only as a Struct or through its own #dig */
+    if (!sp_poly_dig_recv_ok(cur))
       sp_raise_cls("TypeError", sp_sprintf("%s does not have #dig method",
                                            sp_poly_class_name(cur)));
     cur = sp_poly_dig_index(cur, keys[i]);
@@ -7891,6 +7544,9 @@ sp_RbVal sp_poly_enum_chk(sp_RbVal v, const char *m) {
       (v.cls_id == SP_BUILTIN_FLOAT_RANGE || v.cls_id == SP_BUILTIN_TIME_RANGE ||
        (v.cls_id == SP_BUILTIN_RANGE && ((sp_Range *)v.v.p)->nobeg))) return v;
   sp_poly_iter_check(v, m);
+  /* first(n) and take(n) run a user object's #each only n far, through the
+     Enumerator over it, which the caller reads that far */
+  if (ft) { sp_RbVal g = sp_poly_user_gen(v); if (g.tag == SP_TAG_OBJ) return g; }
   /* a user object's elements are read once, by walking its #each, and handed
      on as the Array they are, so that walk is not run again by the caller */
   if (v.tag == SP_TAG_OBJ && v.cls_id >= 0) return sp_box_poly_array(sp_poly_to_a_arr_as(v, m, 0));
@@ -8996,6 +8652,30 @@ const char *sp_str_byteslice_poly(sp_RbVal recv, sp_RbVal a) {
   return sp_str_byteslice1(sp_poly_recv_s(recv, "byteslice"), i);
 }
 
+/* Array, Hash and Regexp.try_convert on a program object: its #to_ary,
+   #to_hash or #to_regexp (public or not), reached through the generated
+   bridges, as CRuby's rb_check_convert_type calls it. No such method, or
+   an answer of nil, is nil; an answer of another class is CRuby's
+   TypeError. */
+static sp_RbVal sp_poly_try_convert_obj(sp_RbVal x, const char *cn, const char *mn, int which) {
+  sp_RbVal a = sp_box_nil();
+  SP_GC_ROOT_RBVAL(x);
+  if (which < 0) {
+    if (!sp_obj_to_ary_fn) return a;
+    a = sp_obj_to_ary_fn(x);
+  }
+  else if (!sp_obj_conv_fn || !sp_obj_conv_fn((int)x.cls_id, x.v.p, which, &a)) return sp_box_nil();
+  SP_GC_ROOT_RBVAL(a);
+  if (a.tag == SP_TAG_NIL) return a;
+  int ok = which < 0 ? a.tag == SP_TAG_OBJ && sp_poly_is_array_kind(a.cls_id)
+         : which == 5 ? a.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(a.cls_id)
+         : a.tag == SP_TAG_OBJ && a.cls_id == SP_BUILTIN_REGEX;
+  if (ok) return a;
+  const char *xn = sp_poly_class_name(x);
+  sp_raise_cls("TypeError", sp_sprintf("can't convert %s to %s (%s#%s gives %s)", xn, cn, xn, mn, sp_poly_class_name(a)));
+  return a;
+}
+
 sp_RbVal sp_poly_class_try_convert(sp_RbVal k, sp_RbVal x) {
   const char *n = sp_class_val_name(k);
   int ok;
@@ -9009,6 +8689,11 @@ sp_RbVal sp_poly_class_try_convert(sp_RbVal k, sp_RbVal x) {
     ok = x.tag == SP_TAG_INT || x.tag == SP_TAG_BIGINT;
   }
   else return sp_raise_nomethod(sp_nomethod_msg("try_convert", k));
+  if (!ok && sp_poly_is_user_obj(x) && x.v.p) {
+    if (strcmp(n, "Array") == 0) return sp_poly_try_convert_obj(x, n, "to_ary", -1);
+    if (strcmp(n, "Hash") == 0) return sp_poly_try_convert_obj(x, n, "to_hash", 5);
+    if (strcmp(n, "Regexp") == 0) return sp_poly_try_convert_obj(x, n, "to_regexp", 7);
+  }
   return ok ? x : sp_box_nil();
 }
 
@@ -9778,6 +9463,9 @@ sp_RbVal sp_poly_first(sp_RbVal v) {
   /* an Enumerator answers the first item it yields, running a generator
      only that far */
   if (v.cls_id == SP_BUILTIN_ENUMERATOR && v.v.p) return sp_enum_first_boxed(v);
+  /* a program Enumerable's #each runs only to its first element, as CRuby's */
+  { sp_RbVal g = sp_poly_user_gen(v);
+    if (g.tag == SP_TAG_OBJ) return sp_enum_first_boxed(g); }
   { sp_PolyArray *ue = sp_poly_user_elems(v);
     if (ue) return ue->len > 0 ? ue->data[0] : sp_box_nil(); }
   /* any other object (a Struct, one with no #each) answers through its

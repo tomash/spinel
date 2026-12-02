@@ -1352,7 +1352,20 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       if (recv >= 0 && rt == TY_CLASS) {
         int pyes = 0;
         if (rt_probe_answer(c, id, &pyes) && pyes) {
-          buf_puts(b, "!sp_class_nil_p("); emit_expr(c, recv, b); buf_puts(b, ")"); return 1;
+          /* (a builtin class that undefines the name on its own side, as
+             Integer does new, answers false: its id is told apart here) */
+          int tk = ++g_tmp;
+          buf_printf(b, "({ sp_Class _cl%d = ", tk); emit_expr(c, recv, b);
+          buf_printf(b, "; !sp_class_nil_p(_cl%d)", tk);
+          const BuiltinClass *br;
+          for (int i = 0; (br = builtin_class_at(i)); i++)
+            if (br->id && (br->flags & BC_CLASS) && builtin_singleton_undefines(br->name, qm))
+              buf_printf(b, " && _cl%d.cls_id != %d", tk, br->id);
+          /* (a program's reopening of one, unless it defines the name) */
+          for (int k = 0; k < c->nclasses; k++)
+            if (builtin_class_lacks_cmethod(c, k, qm)) buf_printf(b, " && _cl%d.cls_id != %d", tk, k);
+          buf_puts(b, "; })");
+          return 1;
         }
       }
     }
@@ -3063,6 +3076,9 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         /* attr writer -> field write, UNLESS an explicit `def x=` overrides it
            at an equal-or-more-derived class; then fall through to dispatch. */
         int _awins = attr_writer_field(c, id, _arc, _abase, name, &_adefc);
+        /* (nor where a subclass answers the name and the receiver may be
+           its instance: the call dispatches on its class, as typed) */
+        if (_awins && cplan_subclass_dispatch(c, id, _arc, name)) _awins = 0;
         if (_awins) {
           if (emit_or_take_back(c, id, b, emit_vis_refusal)) return 1;   /* `private :x=` on the writer */
           char _aivn[258]; snprintf(_aivn, sizeof _aivn, "@%s", _abase);

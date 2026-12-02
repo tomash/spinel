@@ -439,8 +439,12 @@ int an_yield_site_builtin_answer(Compiler *c, int id, TyKind kind, TyKind *out) 
      too (see that function). Other names over non-numeric kinds still take
      the old path: the emitter does not yet box every per-site answer into a
      poly slot, so widening them fails to compile. */
+  /* A boxed site (a block answering a String or an Array, or nil) is
+     answered per site too: its call is the boxed receiver's own, whose
+     answer the slot holds. Declined, the yield kept the other site's kind
+     and `yield.succ` stored the boxed site's value into an Integer. */
   if (nt_kind(nt, id) != NK_CallNode || cplan_builtin_call(c, id) ||
-      !(comp_yield_chain_reopened(c, id) || ty_is_numeric(kind) ||
+      !(comp_yield_chain_reopened(c, id) || ty_is_numeric(kind) || kind == TY_POLY ||
         yield_site_per_kind_name(nt_str(nt, id, "name")))) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
@@ -450,6 +454,10 @@ int an_yield_site_builtin_answer(Compiler *c, int id, TyKind kind, TyKind *out) 
   an_face_push(recv, kind);
   TyKind ft = infer_call(c, id);
   an_face_pop();
+  /* a boxed site that the pinned inference leaves unanswered (slice!, sort!
+     on a value that may be an Array or nil) runs the boxed receiver's
+     dynamic dispatch, which answers boxed */
+  if (kind == TY_POLY && ft == TY_UNKNOWN) ft = TY_POLY;
   busy = 0;
   const BuiltinOp *srow = c->bop_inf[id];
   c->bop_inf[id] = srow ? srow : rkeep;
@@ -2541,8 +2549,10 @@ int hash_enum_redispatch(Compiler *c, int id) {
    `accp`: a bare read of it (`...; acc`) or a call whose receiver is it
    (`acc << x`, `acc.merge(...)`). Such a tail carries the accumulator's own
    (seed) type even when the param currently infers poly, so it must not trip
-   the poly-widening of the fold's result type (#3240). */
-int reduce_tail_from_acc(Compiler *c, int tail, const char *accp) {
+   the poly-widening of the fold's result type (#3240). A call of a method
+   of the seed's own class (`acc.step(x)`) answers what that method answers
+   instead: one known to answer another type is not the accumulator. */
+int reduce_tail_from_acc(Compiler *c, int tail, const char *accp, TyKind seed) {
   const NodeTable *nt = c->nt;
   if (tail < 0 || !accp) return 0;
   NodeKind ty_k = nt_kind(nt, tail);
@@ -2555,8 +2565,13 @@ int reduce_tail_from_acc(Compiler *c, int tail, const char *accp) {
     const char *cn = nt_str(nt, tail, "name");
     if (cn && (sp_streq(cn, "[]") || sp_streq(cn, "dig") || sp_streq(cn, "fetch"))) return 0;
     int rcv = nt_ref(nt, tail, "receiver");
-    if (rcv >= 0 && nt_kind(nt, rcv) == NK_LocalVariableReadNode)
-      return nt_str(nt, rcv, "name") && sp_streq(nt_str(nt, rcv, "name"), accp);
+    if (rcv < 0 || nt_kind(nt, rcv) != NK_LocalVariableReadNode ||
+        !nt_str(nt, rcv, "name") || !sp_streq(nt_str(nt, rcv, "name"), accp)) return 0;
+    if (cn && ty_is_object(seed)) {
+      int mi = comp_name_responder(c, ty_object_class(seed), cn, 0);
+      if (mi >= 0 && c->scopes[mi].ret != TY_UNKNOWN && c->scopes[mi].ret != seed) return 0;
+    }
+    return 1;
   }
   return 0;
 }
@@ -3330,6 +3345,11 @@ TyKind infer_call(Compiler *c, int id) {
     }
   }
   TyKind t = infer_call_inner(c, id);
+  /* a Class value the boxed receiver holds answers by its class method of
+     the name, which the dispatch arms ahead of the builtin's shortcut
+     (cplan_cls_value_arm): the slot holds that answer too */
+  if (!an_builtin_only && !ty_is_untyped(t) && cplan_cls_value_arm(c, id))
+    t = an_class_concrete(c, id, nt_str(c->nt, id, "name"), t);
   if (t == TY_UNKNOWN && boxed_struct_aref_may_construct(c, id)) return TY_POLY;
   int av = t == TY_UNKNOWN ? builtin_arity_violation(c, id, 0) : 0;
   if (av) return av == 2 ? TY_POLY : TY_NIL;
@@ -4824,7 +4844,7 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
          connection, or with `exception: false` the connection or the
          :wait_readable marker; to_io answers the handle itself */
       if (sp_feature_required("socket") && sp_streq(name, "accept") && argc == 0)
-        { *out = an_poly_concrete(c, id, name, TY_IO); return 1; }
+        { *out = an_poly_concrete(c, id, name, program_makes_socket_class(c) ? TY_POLY : TY_IO); return 1; }
       /* and its shutdown, as the TY_IO arm types it */
       if (sp_feature_required("socket") && sp_streq(name, "shutdown") && argc <= 1)
         { *out = an_poly_concrete(c, id, name, TY_INT); return 1; }
@@ -4852,7 +4872,8 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
           { *out = an_poly_concrete(c, id, name, TY_STRING); return 1; }
       }
       if (sp_feature_required("socket") && sp_streq(name, "accept_nonblock"))
-        { *out = an_poly_concrete(c, id, name, an_nonblock_no_exception(c, id) ? TY_POLY : TY_IO); return 1; }
+        { *out = an_poly_concrete(c, id, name, an_nonblock_no_exception(c, id) || program_makes_socket_class(c)
+                                                ? TY_POLY : TY_IO); return 1; }
       /* (a program class with a to_io of its own among the receiver's
          kinds -- a package's StringIO reopened with one -- answers itself:
          the join is boxed, where the IO's type alone made the arm assign a
@@ -5514,7 +5535,8 @@ static int infer_builtin_cmethod_call(Compiler *c, int id, const NodeTable *nt, 
     if (rk == NK_ConstantReadNode && key_name(c, recv) &&
         sp_streq(key_name(c, recv), "Addrinfo") && sp_feature_required("socket")) {
       if (((sp_streq(name, "tcp") || sp_streq(name, "udp")) && argc == 2) ||
-          ((sp_streq(name, "ip") || sp_streq(name, "unix")) && argc == 1))
+          ((sp_streq(name, "ip") || sp_streq(name, "unix")) && argc == 1) ||
+          (sp_streq(name, "unix") && argc == 2))
         { *out = TY_ADDRINFO; return 1; }
     }
     /* BasicSocket.do_not_reverse_lookup, on any socket class; the writer
@@ -5722,7 +5744,10 @@ static int infer_handle_call(Compiler *c, int id, const NodeTable *nt, const cha
     if (sp_streq(name, "sync=") && argc >= 1) { *out = infer_type(c, argv[0]); return 1; }
     /* socket methods on the IO handle (#2922) */
     if (sp_feature_required("socket")) {
-      if (sp_streq(name, "accept") && argc == 0) { *out = TY_IO; return 1; }
+      /* a Socket server's accept answers [Socket, Addrinfo]: boxed where one
+         can meet another server's */
+      if (sp_streq(name, "accept") && argc == 0)
+        { *out = program_makes_socket_class(c) ? TY_POLY : TY_IO; return 1; }
       if ((is_socket_address(name)) && argc <= 1)
         { *out = TY_POLY_ARRAY; return 1; }
       /* the reverse-lookup flag; its writer answers its argument */
@@ -5738,7 +5763,7 @@ static int infer_handle_call(Compiler *c, int id, const NodeTable *nt, const cha
           sp_streq(name, "connect_nonblock"))
         { *out = an_nonblock_no_exception(c, id)
                ? TY_POLY                                  /* :wait_* or the value */
-               : sp_streq(name, "accept_nonblock") ? TY_IO
+               : sp_streq(name, "accept_nonblock") ? (program_makes_socket_class(c) ? TY_POLY : TY_IO)
                : sp_streq(name, "recv_nonblock") ? TY_STRING : TY_INT; return 1; }
       if (sp_streq(name, "recv") && (argc == 1 || argc == 2)) { *out = TY_STRING; return 1; }
       if (sp_streq(name, "recvfrom") && (argc == 1 || argc == 2)) { *out = TY_POLY_ARRAY; return 1; }
@@ -8084,7 +8109,8 @@ static int infer_universal_call(Compiler *c, int id, const NodeTable *nt, const 
      Hash container uses, so a user `def hash = v.hash` composes consistently. A
      concrete user object is left to its own #hash method dispatch (which may
      return any type -- honored via the sp_obj_hash_hook for keys). */
-  if (sp_streq(name, "hash") && recv >= 0 && argc == 0 && !ty_is_object(rt)) { *out = TY_INT; return 1; }
+  if (sp_streq(name, "hash") && recv >= 0 && argc == 0 && !ty_is_object(rt) &&
+      !(rt == TY_POLY && cplan_boxed_own_arm(c, name, 0))) { *out = TY_INT; return 1; }
   if (sp_streq(name, "between?") && argc == 2 && (rt == TY_STRING || ty_is_numeric(rt))) { *out = TY_BOOL; return 1; }
   /* int & | ^ a Bignum operand promotes (#2422). `&` too: a negative receiver
      is sign-extended forever, so `-1 & 0xFFFFFFFFFFFFFFFF` IS that mask. */
@@ -8806,7 +8832,13 @@ static int infer_nil_chain_call(Compiler *c, int id, const NodeTable *nt, const 
     int cargs = nt_ref(nt, recv, "arguments");
     int cac = 0; if (cargs >= 0) nt_arr(nt, cargs, "arguments", &cac);
     int pr = nt_ref(nt, recv, "receiver");
-    if (cac == 0 && pr >= 0 && comp_builtin_kind_reopen_mi(c, id, TY_ENUMERATOR, name) < 0) {
+    /* (an Enumerator's cycle, through the to_a hop the analysis routes it
+       by, is an Enumerator cycled as it is pulled: Enumerator#first's row
+       answers, as codegen's emit_cycle_bounded_expr declines it) */
+    int hop = pr >= 0 && nt_kind(nt, pr) == NK_CallNode && nt_str(nt, pr, "enum_hop") &&
+              nt_str(nt, pr, "name") && sp_streq(nt_str(nt, pr, "name"), "to_a") &&
+              nt_ref(nt, pr, "receiver") >= 0 && infer_type(c, nt_ref(nt, pr, "receiver")) == TY_ENUMERATOR;
+    if (cac == 0 && pr >= 0 && !hop && comp_builtin_kind_reopen_mi(c, id, TY_ENUMERATOR, name) < 0) {
       TyKind rt2 = infer_type(c, pr); if (ty_is_array(rt2)) { *out = rt2; return 1; }
     }
   }
@@ -10011,11 +10043,10 @@ static TyKind infer_env_store_result(Compiler *c, int argc, const int *argv) {
 static int an_bare_type(Compiler *c, int id, const char *name, TyKind *out) {
   const NodeTable *nt = c->nt;
   if (nt_ref(nt, id, "receiver") >= 0) return 0;
-  /* (a call the owner raises for, a public_send's privacy raise on the self the code runs with or a miss on every
-     self, stands for the raise's placeholder: nil boxed, emit_raise_placeholder's for a call with no type) */
+  /* (a call the owner raises for, cplan_bare_raises_at, stands for the raise's placeholder: nil boxed,
+     emit_raise_placeholder's for a call with no type) */
+  if (cplan_bare_raises_at(c, id, ie_class_of(c, id))) return *out = TY_POLY, 1;
   int vis = nt_str(nt, id, "vis_enforce") != NULL;
-  if (vis ? cplan_bare_vis_raise(c, id, ie_class_of(c, id)) != 0 : nt_ref(nt, id, "block") < 0 && cplan_bare_raises(c, id))
-    return *out = TY_POLY, 1;
   if (vis || nt_ref(nt, id, "block") >= 0) return 0;
   int bmi = call_target(c, id, -1, name, CT_TOP | CT_INCLUDED, NULL);
   int bvia = bmi >= 0 && c->scopes[bmi].class_id >= 0 && !c->scopes[bmi].is_cmethod ? UC_INCLUDED : UC_TOP;
@@ -11114,12 +11145,24 @@ int an_call_diverges(Compiler *c, int id) {
   mtab_pop(c, mt_was);
   return diverges;
 }
-/* ...and a bare raise or fail that reaches Kernel's: what raises into a
-   rescue (a throw is caught by a caller that goes on, an exit is not
-   rescued by a plain rescue) */
+/* ...and a bare raise or fail that reaches Kernel's, or a bare call the
+   owner raises for (cplan_bare_raises_at): what raises into a rescue (a throw is
+   caught by a caller that goes on, an exit is not rescued by a plain
+   rescue) */
 int an_call_raises(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
-  return an_call_diverges(c, id) && is_raise_alias(nt_str(nt, nt_paren_single(nt, id), "name"));
+  int last = nt_paren_single(nt, id);
+  return (an_call_diverges(c, id) && is_raise_alias(nt_str(nt, last, "name"))) || cplan_bare_raises_at(c, last, ie_class_of(c, last));
+}
+/* Does begin id's body end in a call that raises (an_call_raises)? Its
+   else clause never runs then: the begin's value is its rescue clauses'
+   alone, and the else gives none. */
+int an_begin_else_dead(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int body = nt_ref(nt, id, "statements");
+  if (body < 0 || nt_ref(nt, id, "rescue_clause") < 0) return 0;
+  int bn = 0; const int *bs = nt_arr(nt, body, "body", &bn);
+  return bn > 0 && bs && an_call_raises(c, bs[bn - 1]);
 }
 /* Whether call `w`, named `wn`, can run a method the program defines: a
    receiverless call (or one on self) when some user method has the name; a
@@ -13404,11 +13447,9 @@ TyKind infer_uncached(Compiler *c, int id) {
     }
     TyKind body_t = r;
     /* a body whose last statement is a bare raise diverges: the begin's value
-       comes from the rescue arms alone, so their type must not widen (#2739) */
-    if (body >= 0 && nt_ref(nt, id, "rescue_clause") >= 0) {
-      int bn = 0; const int *bs = nt_arr(nt, body, "body", &bn);
-      if (bn > 0 && bs && an_call_raises(c, bs[bn - 1])) r = TY_VOID;
-    }
+       comes from the rescue arms alone, so their type must not widen (#2739),
+       and an else never runs (an_begin_else_dead) */
+    if (an_begin_else_dead(c, id)) r = TY_VOID;
     /* An empty container body reads UNKNOWN for want of an element type, not
        because it diverges. Left as "no value" the begin took the handler's
        type alone, and the array pointer went into an sp_int slot (#3496).

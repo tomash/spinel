@@ -229,6 +229,9 @@ typedef struct {
                        left unpinned -- but the element evidence
                        narrow_object_arrays starts its slot from, as an
                        ivar's ivar_oa_seed is a request (seed_method) */
+  int ext_abi;      /* (params) of an --ext-entry or an --ext-class method:
+                       its C type is the ABI a host calls, so a seed keeps
+                       it (param_seed_holds) */
   int rbs_box_held; /* (params) a box reached the container seed while the
                        fixpoint ran and the seed held: it may have been a
                        transient, so the settled types decide whether the
@@ -1766,6 +1769,8 @@ typedef struct {
   int has_record;      /* some class is a Struct or Data class (register_struct_members) */
   unsigned bo_ref_ver; /* nt->version when bo_ref was computed (+1; 0 = uncached) */
   signed char bo_ref;  /* cached program_has_basic_object answer */
+  unsigned sock_cls_ver; /* 1 once sock_cls is computed (asked once: program_makes_socket_class) */
+  signed char sock_cls;  /* cached program_makes_socket_class answer */
   /* the nodes infer_type answered as an Array subclass instance's Array
      (ary_operand, an_ary_viewed_mark), indexed by node; NULL until one is */
   unsigned char *ary_viewed;
@@ -1869,6 +1874,8 @@ typedef struct {
   int uses_kw_to_hash;
   /* the program converts a `&` operand ahead of its call (__blk_conv): the bridge carries the #to_proc row. */
   int uses_blk_conv;
+  /* the program calls try_convert and defines #to_regexp: the bridge carries the #to_regexp row (Regexp.try_convert). */
+  int uses_re_conv;
   /* the methods CRuby calls that the program does not name, as the last
      reachability run found them (implicit_calls.h); freed with the Compiler */
   struct IcState *ic;
@@ -2114,10 +2121,12 @@ typedef struct {
      value (call_plan.c, ver_cells_put; cplan_vis_cell_after) */
   struct VerVisAfter { int node, cell, v, elem; } *ver_vis_after;
   int nver_vis_after;
-  /* the visibility cells a call guard reads (CallPlan.vis_cell), one per call
-     and cell: the history's name, its cell, the call; written: its cell's
-     writes are placed (call_plan.c, ver_cells_put) */
-  struct VerVisRead { char *name; int cell, call, written; } *ver_vis_reads;
+  /* the visibility and liveness cells a call guard reads (CallPlan.vis_cell,
+     cplan_top_def_live_cell_var), one per call and cell: the history's name,
+     its cell, the call; written: its cell's writes are placed; live: reads
+     the version cell (`$__spinel_ver_N`) for liveness rather than visibility
+     (call_plan.c, ver_cells_put) */
+  struct VerVisRead { char *name; int cell, call, written, live; } *ver_vis_reads;
   int nver_vis_reads, ver_vis_read_new;
   /* ...each call's own cell + 1, by node (one cell per call), and each scope's state as a history a guard
      may read: 1 its cell is listed, 2 it has none to list (a version the record proves, or more than one) */
@@ -2509,6 +2518,12 @@ LocalVar *scope_local(Scope *s, const char *name);
    degrades. slot_set is the same with the merged type already decided. */
 int slot_take(Compiler *c, LocalVar *lv, TyKind t, int node);
 int value_may_be_range(Compiler *c, int node);
+/* ... or by its own sources, followed by form: a local written such a
+   value, and an element read out of an Array that holds one (a literal
+   with a Range beside other kinds, `[1..2, "s"][i]`, a local written one,
+   or a rest whose calls pass one, which a splat spreads into the call).
+   An index that may be a Range takes the slice. */
+int index_may_be_range(Compiler *c, int node);
 int slot_set(Compiler *c, LocalVar *lv, TyKind merged, TyKind t, int node);
 /* A rule sets the slot to `t` and says why in its own words, with `node`
    its subject (a default's expression, an argument) or -1. The why is
@@ -2664,6 +2679,11 @@ const char *comp_class_inspect_suffix(Compiler *c, int ci, const char *name);   
 const char *comp_class_base_display_fn(Compiler *c);
 int cls_user_display_mi(Compiler *c, int site, int k, const char *nm);
 int prog_has_cls_user_display(Compiler *c, const char *nm);
+/* Does the program make a handle of class Socket (Socket.new, .pair,
+   .for_fd ...)? Only then can an accept meet a Socket server, whose
+   accept answers [Socket, Addrinfo] where a TCPServer's answers the
+   connection alone. */
+int program_makes_socket_class(Compiler *c);
 int        class_var_static_ci(Compiler *c, int node);  /* local holding one class const */
 int        class_recv_static_ci(Compiler *c, int node); /* constant or local naming one class, or self in a class body */
 int        class_ivar_static_ci(Compiler *c, int node); /* ivar read in an instance method holding one class const (analyze_util.c) */
@@ -2878,8 +2898,6 @@ const int *comp_name_responders_nodep(Compiler *c, const char *name, int is_cm, 
    every scope of the program for each class read the class's own list while the scope index is frozen. */
 int *comp_class_scopes(Compiler *c, int cls, int *n);
 void name_owners_free(Compiler *c);
-/* Whether boxed #hash sends can select a user-defined reader. */
-int        comp_has_hash_reader(Compiler *c);
 /* Whether some class's chain answers `name` with a reader
    (comp_reader_in_chain), kept per name while the reader and alias tables
    and the class shape stand still. A retargeted send on a boxed receiver

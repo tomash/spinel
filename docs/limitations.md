@@ -52,7 +52,7 @@ registry, or stack reification -- none of which exist in a flat compiled binary.
 | Feature | Behaviour | Why it's fundamental |
 |---|---|---|
 | `eval` / `instance_eval("str")` / `class_eval("str")` | unsupported, refused at compile time | needs a runtime parser + type system. (Block forms -- `instance_eval { }` -- DO work; the block is compiled. A `def` in an `instance_eval` / `instance_exec` block defines a class method when the receiver is a class or module the program names, or `self` directly in a class body, beside any other statements of the block and with instance_exec's arguments; a `def` in such a block on any other receiver (a local, a constant holding a value, a path that does not resolve) is refused.) One String form is expanded at compile time: `class_eval` / `module_eval` on self in a class or module body with a literal String, whose interpolations are only the loop variable of an enclosing `each` over a literal array (or its `to_s` / `upcase` / `downcase` / `capitalize`). Any other String `class_eval` or `module_eval` (an interpolated constant, a String only the run time has, an explicit receiver), and `instance_eval` of a String, is refused. Code in a branch ruled out by a provably fixed compile-time guard (`RUBY_ENGINE`, `RUBY_PLATFORM`, `RUBY_VERSION`, target-fixed `defined?` / `Object.const_defined?`, or `-D NAME[=VALUE]`, combined with `==`, `!=`, `<`, `<=`, `>`, `>=`, `.include?`, `.start_with?`, `.end_with?`, `.empty?`, `.nil?`, `!`, `&&`, `||`) is pruned before `require` resolution and type inference while preserving Ruby's lexical local-variable declarations and `nil` return values, so cross-runtime libraries can keep CRuby/server-only `require`s and `eval` backends without external preprocessors. `defined?(Const)` is conservative and never folds to `nil` when a reachable `require` or later definition could define `Const`. |
-| `method_missing` | dispatched where analysis knows a receiver class that has a hook and lacks the requested method. A split between a method and a hook holds a computed receiver once, before the arguments. Receiverless calls use self's class and its subclasses, including when self is known in an `instance_eval` block. A base String can also reach its hook when an `undef` removes a builtin. That lookup uses the versions the load record can resolve, including supported conditional definitions. A `super` from the hook that reaches BasicObject#method_missing raises the error CRuby's does for the call that ran the hook, which that call leaves in a reason as CRuby's dispatch does (per fiber and thread, the last one set): NameError for a variable-like call (`x` with no receiver or arguments), `super: no superclass method` for a `super` no method answers, NoMethodError for any other. A call that finds no method on an object without a hook of the program's does not set the reason, where CRuby's does, and neither does a call of a private or protected method from outside, whose hook's `super` raises the `undefined method` NoMethodError where CRuby's names the method private or protected (except one of Kernel's functions called with an explicit receiver or by `public_send` (`o.format`), which reaches the hook and whose `super` raises the private-method error, and a call with an explicit receiver of a top-level def, whose class's hook that is only `super` or `super(n, *a)` raises the private-method error; a hook that does more before its `super`, or whose `super` names another method, keeps that limit). A bare call does not reach a hook that a reopening defines after the call may first run: it raises its NameError before the reopening and after it. A hook with `...`, one defined in a module, or one with a `super` among another `super`'s arguments is not split to when it calls `super`. Splitting calls with literal blocks remains limited | each call site is a direct C call or dispatch over known targets. Analysis includes the hook's result wherever the call can reach it. Defining the hook can warn at compile time. The hook is also callable explicitly. |
+| `method_missing` | dispatched where analysis knows a receiver class that has a hook and lacks the requested method. A split between a method and a hook holds a computed receiver once, before the arguments. Receiverless calls use self's class and its subclasses, including when self is known in an `instance_eval` block; in a method of a reopened `Object` or `Kernel`, or of a module `Object` includes, they use every class of the program, and a call no hook takes raises naming self, in a block or a lambda too. A base String can also reach its hook when an `undef` removes a builtin. That lookup uses the versions the load record can resolve, including supported conditional definitions. A `super` from the hook that reaches BasicObject#method_missing raises the error CRuby's does for the call that ran the hook, which that call leaves in a reason as CRuby's dispatch does (per fiber and thread, the last one set): NameError for a variable-like call (`x` with no receiver or arguments), `super: no superclass method` for a `super` no method answers, NoMethodError for any other. A call that finds no method on an object without a hook of the program's does not set the reason, where CRuby's does, and neither does a call of a private or protected method from outside, whose hook's `super` raises the `undefined method` NoMethodError where CRuby's names the method private or protected (except one of Kernel's functions called with an explicit receiver or by `public_send` (`o.format`), which reaches the hook and whose `super` raises the private-method error, and a call with an explicit receiver of a top-level def, whose class's hook that is only `super` or `super(n, *a)` raises the private-method error; a hook that does more before its `super`, or whose `super` names another method, keeps that limit). A bare call does not reach a hook that a reopening defines after the call may first run: it raises its NameError before the reopening and after it. A hook with `...`, one defined in a module, or one with a `super` among another `super`'s arguments is not split to when it calls `super`. Splitting calls with literal blocks remains limited | each call site is a direct C call or dispatch over known targets. Analysis includes the hook's result wherever the call can reach it. Defining the hook can warn at compile time. The hook is also callable explicitly. |
 | `send` / `__send__` of one of Kernel's private functions (`o.send(:format, "%d", 1)`, `5.send(:rand, 3)`) | runs Kernel's function where the receiver's class has no method of the name: an object of a program class, whose subclasses that may have instances are asked too (an instance of one with a method of the name runs that), nil, and a value of a builtin type, whose class is asked by CRuby's method tables and the program's own methods; the receiver runs first, once. A receiver typed only at run time (a local that holds values of several classes, or only nil), and nil in a receiver that may be nil whose class has a method of the name, raise the private-method NoMethodError instead, as does a send with a block; a send of `block_given?`, `proc` or another function that reads the caller's frame raises NotImplementedError | the call plan names Kernel's function as the target where it knows the receiver's class; for a boxed receiver that class is known only at run time |
 | `WeakRef` (`require "weakref"`, packages/weakref) | keeps its object alive, `weakref_alive?` is true (CRuby's word for a true, false or nil) as long as the WeakRef lives, and it forwards no calls to the object: read it with `__getobj__` | the collector hands out no weak references, and CRuby's WeakRef is a Delegator, which forwards through `method_missing` (above) |
 | `class_eval` of a string | compiled when the string is a literal or a heredoc with no interpolation, or one whose interpolations are the loop variable of the `CONST.each` / `%w().each` around it, or a constant in call position (racc's `#{Racc_Main_Parsing_Routine}(_racc_setup(), false)`, the send of the method the constant names); any other string is refused | the text has to be known at compile time |
@@ -536,19 +536,16 @@ converts each to the parameter's C type, fills an omitted optional from its
 default, packs a rest, calls the target with its real signature and boxes the
 result. So a Float parameter or return, a call below full arity, a rest
 parameter and a mixed promote signature all answer as CRuby does; a count the
-signature cannot bind is CRuby's `ArgumentError`. What is left:
+signature cannot bind is CRuby's `ArgumentError`. A parameter such a call may
+hand a value of another kind than the method's visible calls pass (a String
+where they pass Integers, an Integer where they pass Floats) is boxed, so the
+body runs with the value as in CRuby; the same holds for a `Method#to_proc`
+lambda read out of a container or a local that may be nil. What is left:
 
-- The thunk converts at the boundary, by the parameter's compiled type. An
-  argument of another kind -- a Float into a parameter the analyzer typed
-  `Integer` because every visible call passed one, a String into a Float
-  parameter -- raises `TypeError` (`wrong argument type Float (expected
-  Integer)`) there, where CRuby would run the body with it (and usually fail
-  inside it). A parameter whose type the analyzer could not see at all is
-  `Integer` by default, so a method called ONLY through a Method object takes
-  Integer arguments; give it one visible call with the intended kinds.
-- A bound builtin's `__bam_` wrapper has no thunk: it keeps the stamped ABIs
-  and declines with `NoMethodError` outside them
-  (`[method(:puts)][0].call(1, 2)`). The proc ABI packs at most 16
+- A bound builtin's `__bam_` wrapper takes the count its visible call sites
+  pass, or the builtin's own when none is visible; a call through a poly slot
+  with a count the wrapper does not take is `ArgumentError` naming that
+  count, where the builtin might take it. The proc ABI packs at most 16
   positional slots, so `Method#to_proc` of a target with more than 16
   positional parameters is not supported.
 - A typed-array adapter value the typed array cannot hold (`arr.method(:push)`
@@ -556,9 +553,8 @@ signature cannot bind is CRuby's `ArgumentError`. What is left:
   `TypeError` every typed-array store raises for such a value (see "A typed
   array holds one kind of element" below). CRuby's Array is heterogeneous and
   would accept it; the typed array is what cannot. Through a poly slot
-  (`[arr.method(:push)][0].call("z")`) the call is an ABI mismatch and
-  declines with `NoMethodError` before any value is examined. An
-  out-of-kind INDEX still raises CRuby's `TypeError`, and a zero-argument
+  (`[arr.method(:push)][0].call("z")`) the adapter's thunk raises the same
+  `TypeError`. An out-of-kind INDEX still raises CRuby's `TypeError`, and a zero-argument
   `arr.method(:[]).call()` raises `ArgumentError` rather than reading index 0.
   A zero-argument `arr.method(:[]).to_proc.call()` raises the same
   `ArgumentError` through the proc trampoline; the unmodeled two-argument
@@ -568,14 +564,16 @@ signature cannot bind is CRuby's `ArgumentError`. What is left:
   "z")` appends `3` and then refuses `"z"`, so a rescued
   `TypeError` leaves the array partially pushed (CRuby's untyped Array
   would have appended both).
-- Over-arity is not modeled: a bound array operator whose wrapper/adapter C
-  cast has a fixed operand count ignores operands past the ones it models.
-  `ia.method(:[]).call(0, 2, 3)` answers `ia[0]` where CRuby raises
-  `ArgumentError`, and `ia.method(:[]=).call(0, 9, 8)` sets index 0 where CRuby
-  performs the slice assignment. The in-range slice forms (two arguments to
-  `[]`, three to `[]=`) are accepted and ignored the same way. A multi-value
-  `push` through a poly slot (`[ia.method(:push)][0].call(8, 9)`) declines with
-  `NoMethodError` where the static route pushes both values.
+- Over-arity is not modeled on the static route: a bound array operator whose
+  wrapper/adapter C cast has a fixed operand count ignores operands past the
+  ones it models. `ia.method(:[]).call(0, 2, 3)` answers `ia[0]` where CRuby
+  raises `ArgumentError`, and `ia.method(:[]=).call(0, 9, 8)` sets index 0
+  where CRuby performs the slice assignment. The in-range slice forms (two
+  arguments to `[]`, three to `[]=`) are accepted and ignored the same way.
+  Through a poly slot the adapter's thunk takes each count Array's op takes
+  (`[ia.method(:push)][0].call(8, 9)` pushes both, `[ia.method(:[]=)][0]`
+  called with a start, a length and a value splices) and raises CRuby's
+  `ArgumentError` for any other.
 
 A parameter default that WRITES a local the method body READS -- the
 `def index_with(default = (no_default = true))` idiom, or
@@ -1869,12 +1867,12 @@ not a class`) at the top level, as `class ::Comparable` anywhere and a
 time; a nested or path-qualified one (`Reports::Warning`, `Text::Comparable`)
 is a class of its own and compiles.
 The methods a top-level `module Kernel` reopening defines are modelled as
-top-level defs (Kernel is mixed into Object, so they are bare calls from
-every scope), and a `Kernel.m(...)` naming one drops its receiver, as the
-builtin Kernel functions do; activesupport's `silence_warnings { ... }` is
-the shape. With an explicit object receiver (`obj.twice(2)`, legal in
-CRuby since Kernel's methods are public) such a method is not reached: the
-call compiles and raises `NoMethodError` at run time.
+top-level defs and as methods of a reopened `Object` (Kernel is mixed into
+Object): a call of such a name, bare or on an explicit receiver
+(`obj.twice(2)`), runs the `Object` one with the caller's self, and a
+`Kernel.m(...)` naming one runs it with the Kernel module as self, a
+`module_function` one too; activesupport's `silence_warnings { ... }` is
+the shape.
 A top-level `def` named like a Kernel function (`loop`, `open`, `eval`,
 `format`) whose body reads `self` runs with main as self. A bare call of it
 from code whose self may be another object than main (a class's method,
@@ -2304,7 +2302,15 @@ UTF-8 agree on every one. What differs:
 (1.to_s + "x").encoding
                      # CRuby: US-ASCII      Spinel: UTF-8
 1.chr.inspect        # CRuby: "\x01"        Spinel: "\u0001"
+"abc".encode(Encoding::US_ASCII).encoding
+                     # CRuby: US-ASCII      Spinel: UTF-8
+"abc".dup.force_encoding("US-ASCII").encoding
+                     # CRuby: US-ASCII      Spinel: UTF-8
 ```
+
+`encode` and `force_encoding` naming US-ASCII keep the bytes CRuby keeps
+(`invalid:`, `undef:` and `replace:` drop or replace the non-ASCII ones as
+CRuby's do); only the encoding they report differs.
 
 The encoding's name, and `inspect`'s escape form for a non-printable byte.
 Normalization can also affect object identity. A boxed `Symbol#name` can

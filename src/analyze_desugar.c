@@ -2216,7 +2216,9 @@ int refuse_instance_eval_defs(Compiler *c) {
    once only its defs and visibility markers are left; anything else keeps a
    module of the rest). reporting.rb is `module_function`, which makes the
    methods callable on the module too: a `Kernel.m(...)` naming a hoisted
-   method drops its receiver, as the builtin Kernel functions do. */
+   method is a call on the Kernel module, which is an object too, so it runs
+   Object's copy with Kernel as its self, past the copy's privacy (a module
+   function's copy is private, as Kernel's instance method is). */
 static int kr_is_visibility_marker(const NodeTable *nt, int st) {
   if (nt_kind(nt, st) != NK_CallNode || nt_ref(nt, st, "receiver") >= 0 ||
       nt_ref(nt, st, "arguments") >= 0 || nt_ref(nt, st, "block") >= 0) return 0;
@@ -2529,8 +2531,8 @@ int desugar_kernel_reopen(Compiler *c) {
   if (!hoisted) return 0;
   for (int r = 0; r < nt_nroots(nt); r++)
     kernel_reopen_mirror_nested(c, nt, nt_ref(nt, nt_root(nt, r), "statements"), names, nn, 1);
-  /* Kernel.silence_warnings { } -> silence_warnings { }; not a private method that is no module function, which
-     the module does not answer (its last word: priv) */
+  /* Kernel.silence_warnings { }: Object's copy on the Kernel module, whatever its visibility; not a private
+     method that is no module function, which the module does not answer (its last word: priv) */
   for (int id = 0; id < n0; id++) {
     if (nt_kind(nt, id) != NK_CallNode) continue;
     int recv = nt_ref(nt, id, "receiver");
@@ -2540,7 +2542,7 @@ int desugar_kernel_reopen(Compiler *c) {
     int named = -1;
     for (int k = 0; k < nn; k++)
       if (sp_streq(names[k], cn)) named = k;
-    if (named >= 0 && !priv[named]) nt_node_set_ref(nt, id, "receiver", -1);
+    if (named >= 0 && !priv[named]) nt_set_ignore_visibility(nt, id, 1);
   }
   comp_grow_node_arrays(c);
   return 1;
@@ -2558,7 +2560,7 @@ int desugar_kernel_reopen(Compiler *c) {
    top-level defs are in statement position and unaliased. */
 typedef struct {
   const char *name;
-  unsigned char has_def, reads_self, is_public, sub_public, blocked;
+  unsigned char has_def, reads_self, is_public, is_private, def_public, sub_public, late_public, seen_def, blocked;
 } TpoEntry;
 
 static int tpo_find_or_add(TpoEntry **arr, int *n, int *cap, const char *name) {
@@ -2707,8 +2709,9 @@ static void tpo_scan_stmts(const NodeTable *nt, int stmts, int *sect, int in_top
       if (ei >= 0) {
         if (nt_int(nt, st, "kernel_def", 0)) (*ents)[ei].blocked = 1;
         else {
-          (*ents)[ei].has_def = 1;
-          if (*sect == BVIS_PUBLIC) (*ents)[ei].is_public = 1;
+          if ((*ents)[ei].has_def < 2) (*ents)[ei].has_def++;
+          if (*sect == BVIS_PUBLIC) (*ents)[ei].is_public = (*ents)[ei].def_public = 1;
+          else (*ents)[ei].is_private = 1;
         }
       }
       continue;
@@ -2722,8 +2725,9 @@ static void tpo_scan_stmts(const NodeTable *nt, int stmts, int *sect, int in_top
         if (nt_int(nt, wd, "kernel_def", 0) || vis == BVIS_PROTECTED || vis == BVIS_MODULE_FUNCTION)
           (*ents)[ei].blocked = 1;
         else {
-          (*ents)[ei].has_def = 1;
-          if (vis == BVIS_PUBLIC) (*ents)[ei].is_public = 1;
+          if ((*ents)[ei].has_def < 2) (*ents)[ei].has_def++;
+          if (vis == BVIS_PUBLIC) (*ents)[ei].is_public = (*ents)[ei].def_public = 1;
+          else if (vis == BVIS_PRIVATE) (*ents)[ei].is_private = 1;
         }
       }
       continue;
@@ -2794,53 +2798,91 @@ static void tpo_scan_stmts(const NodeTable *nt, int stmts, int *sect, int in_top
   }
 }
 
-static void tpo_mark_self_stmts(const NodeTable *nt, int stmts, TpoEntry *ents, int nent) {
+static void tpo_mark_late_refs(const NodeTable *nt, int id, TpoEntry *ents, int nent) {
+  if (id < 0) return;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_CallNode) {
+    int ei = tpo_find(ents, nent, nt_str(nt, id, "name"));
+    if (ei >= 0 && ents[ei].def_public && !ents[ei].seen_def) ents[ei].late_public = 1;
+  }
+  else if (k == NK_SymbolNode) {
+    int ei = tpo_find(ents, nent, nt_str(nt, id, "value"));
+    if (ei >= 0 && ents[ei].def_public && !ents[ei].seen_def) ents[ei].late_public = 1;
+  }
+  for (int i = 0, nr = nt_num_refs(nt, id); i < nr; i++)
+    tpo_mark_late_refs(nt, nt_ref_at(nt, id, i), ents, nent);
+  for (int i = 0, na = nt_num_arrs(nt, id); i < na; i++) {
+    int n = 0; const int *a = nt_arr_at(nt, id, i, &n);
+    for (int j = 0; j < n; j++) tpo_mark_late_refs(nt, a[j], ents, nent);
+  }
+}
+
+static void tpo_mark_self_stmts(const NodeTable *nt, int stmts, int in_top_body, TpoEntry *ents, int nent, unsigned char *visited) {
   if (stmts < 0 || nt_kind(nt, stmts) != NK_StatementsNode) return;
   int bn = 0; const int *bb = nt_arr(nt, stmts, "body", &bn);
   for (int i = 0; i < bn; i++) {
     int st = bb[i];
     NodeKind k = nt_kind(nt, st);
+    if (k == NK_LoadNode) {
+      int tf = (int)nt_int(nt, st, "target_file", -1);
+      if (tf >= 0 && tf < nt_nroots(nt) && !visited[tf]) {
+        visited[tf] = 1;
+        tpo_mark_self_stmts(nt, nt_ref(nt, nt_root(nt, tf), "statements"), in_top_body, ents, nent, visited);
+      }
+      continue;
+    }
     int d = (k == NK_DefNode && nt_ref(nt, st, "receiver") < 0) ? st : kr_worded_def(nt, st);
     if (d >= 0 && !nt_int(nt, d, "kernel_def", 0)) {
       int ei = tpo_find(ents, nent, nt_str(nt, d, "name"));
-      if (ei >= 0 && !ents[ei].blocked &&
-          (tpo_subtree_reads_self(nt, nt_ref(nt, d, "body"), ents, nent) ||
-           tpo_subtree_reads_self(nt, nt_ref(nt, d, "parameters"), ents, nent)))
-        ents[ei].reads_self = 1;
+      if (ei >= 0 && !ents[ei].blocked) {
+        if (tpo_subtree_reads_self(nt, nt_ref(nt, d, "body"), ents, nent) ||
+            tpo_subtree_reads_self(nt, nt_ref(nt, d, "parameters"), ents, nent))
+          ents[ei].reads_self = 1;
+        if (in_top_body) ents[ei].seen_def = 1;
+        else if (ents[ei].def_public) ents[ei].late_public = 1;
+      }
+      tpo_mark_late_refs(nt, nt_ref(nt, d, "body"), ents, nent);
+      tpo_mark_late_refs(nt, nt_ref(nt, d, "parameters"), ents, nent);
       continue;
     }
     if (k == NK_IfNode || k == NK_UnlessNode) {
-      tpo_mark_self_stmts(nt, nt_ref(nt, st, "statements"), ents, nent);
+      tpo_mark_late_refs(nt, nt_ref(nt, st, "predicate"), ents, nent);
+      tpo_mark_self_stmts(nt, nt_ref(nt, st, "statements"), 0, ents, nent, visited);
       for (int cur = nt_ref(nt, st, "subsequent"); cur >= 0; ) {
         NodeKind ck = nt_kind(nt, cur);
         if (ck == NK_IfNode || ck == NK_UnlessNode) {
-          tpo_mark_self_stmts(nt, nt_ref(nt, cur, "statements"), ents, nent);
+          tpo_mark_late_refs(nt, nt_ref(nt, cur, "predicate"), ents, nent);
+          tpo_mark_self_stmts(nt, nt_ref(nt, cur, "statements"), 0, ents, nent, visited);
           cur = nt_ref(nt, cur, "subsequent");
         }
         else if (ck == NK_ElseNode) {
-          tpo_mark_self_stmts(nt, nt_ref(nt, cur, "statements"), ents, nent);
+          tpo_mark_self_stmts(nt, nt_ref(nt, cur, "statements"), 0, ents, nent, visited);
           break;
         }
         else break;
       }
     }
-    else if (k == NK_WhileNode || k == NK_UntilNode)
-      tpo_mark_self_stmts(nt, nt_ref(nt, st, "statements"), ents, nent);
+    else if (k == NK_WhileNode || k == NK_UntilNode) {
+      tpo_mark_late_refs(nt, nt_ref(nt, st, "predicate"), ents, nent);
+      tpo_mark_self_stmts(nt, nt_ref(nt, st, "statements"), 0, ents, nent, visited);
+    }
     else if (k == NK_BeginNode) {
-      tpo_mark_self_stmts(nt, nt_ref(nt, st, "statements"), ents, nent);
+      tpo_mark_self_stmts(nt, nt_ref(nt, st, "statements"), 0, ents, nent, visited);
       for (int rc = nt_ref(nt, st, "rescue_clause"); rc >= 0; rc = nt_ref(nt, rc, "subsequent"))
-        tpo_mark_self_stmts(nt, nt_ref(nt, rc, "statements"), ents, nent);
+        tpo_mark_self_stmts(nt, nt_ref(nt, rc, "statements"), 0, ents, nent, visited);
       int ec = nt_ref(nt, st, "else_clause");
-      if (ec >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, ec, "statements"), ents, nent);
+      if (ec >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, ec, "statements"), 0, ents, nent, visited);
       int en = nt_ref(nt, st, "ensure_clause");
-      if (en >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, en, "statements"), ents, nent);
+      if (en >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, en, "statements"), 0, ents, nent, visited);
     }
     else if (k == NK_CaseNode) {
+      tpo_mark_late_refs(nt, nt_ref(nt, st, "predicate"), ents, nent);
       int cn = 0; const int *cc = nt_arr(nt, st, "conditions", &cn);
-      for (int j = 0; j < cn; j++) tpo_mark_self_stmts(nt, nt_ref(nt, cc[j], "statements"), ents, nent);
+      for (int j = 0; j < cn; j++) tpo_mark_self_stmts(nt, nt_ref(nt, cc[j], "statements"), 0, ents, nent, visited);
       int ec = nt_ref(nt, st, "else_clause");
-      if (ec >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, ec, "statements"), ents, nent);
+      if (ec >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, ec, "statements"), 0, ents, nent, visited);
     }
+    else tpo_mark_late_refs(nt, st, ents, nent);
   }
 }
 
@@ -2877,7 +2919,7 @@ static int tpo_wrap_in_object(NodeTable *nt, int st, int bare_def, int sect) {
 static int tpo_should_promote(const TpoEntry *e) {
   if (!e || !e->has_def || e->blocked) return 0;
   if (builtin_object_method_known(e->name) || is_kernel_module_function(e->name)) return 0;
-  return (e->is_public && e->reads_self) || e->sub_public;
+  return (e->is_public && (e->reads_self || e->late_public)) || e->sub_public || (e->has_def >= 2 && e->is_public && e->is_private);
 }
 
 static int tpo_rewrite_stmts(NodeTable *nt, int stmts, int *sect, int in_top_body,
@@ -2977,8 +3019,13 @@ int desugar_top_public_object(Compiler *c) {
     tpo_scan_stmts(nt, nt_ref(nt, nt_root(nt, r), "statements"), &sect, 1, &ents, &nent, &cap);
   }
   if (!nent) { free(ents); return 0; }
-  for (int r = 0; r < nt_nroots(nt); r++)
-    tpo_mark_self_stmts(nt, nt_ref(nt, nt_root(nt, r), "statements"), ents, nent);
+  unsigned char *visited = sp_xcalloc((size_t)nt_nroots(nt) + 1, 1);
+  for (int r = 0; r < nt_nroots(nt); r++) {
+    if (visited[r]) continue;
+    visited[r] = 1;
+    tpo_mark_self_stmts(nt, nt_ref(nt, nt_root(nt, r), "statements"), 1, ents, nent, visited);
+  }
+  free(visited);
   int any = 0;
   for (int i = 0; i < nent && !any; i++) any = tpo_should_promote(&ents[i]);
   if (!any) { free(ents); return 0; }
@@ -4614,7 +4661,9 @@ int desugar_reopen_implicit_self(Compiler *c) {
     if (nt_kind(nt, id) != NK_CallNode) continue;
     if (nt_ref(nt, id, "receiver") >= 0) continue;
     const char *nm = nt_str(nt, id, "name");
-    if (!nm || reopen_kernel_name(nm)) continue;
+    /* (a call the compiler made, a reason row of the method_missing split's among them, reaches no method of self's:
+       its row answers it) */
+    if (!nm || reopen_kernel_name(nm) || cplan_builtin_call(c, id)) continue;
     if (id >= c->node_cap) continue;
     Scope *sc = comp_scope_of(c, id);
     if (!sc || !sc->name || sc->is_cmethod || sc->class_id < 0 || sc->class_id >= c->nclasses) continue;
@@ -9213,7 +9262,9 @@ static int pre_nt_frame_reads_match(const NodeTable *nt, int id, int root) {
   NodeKind k = nt_kind(nt, id);
   if (!root && pre_nt_is_frame_kind(k)) return 0;
   if (k == NK_BackReferenceReadNode || k == NK_NumberedReferenceReadNode) return 1;
-  if (k == NK_GlobalVariableReadNode) {
+  /* (`$~ ||= v`, `&&=`: a read of the state before the write) */
+  if (k == NK_GlobalVariableReadNode || k == NK_GlobalVariableOrWriteNode || k == NK_GlobalVariableAndWriteNode ||
+      k == NK_GlobalVariableOperatorWriteNode) {
     const char *gn = nt_str(nt, id, "name");
     if (gn && sp_pre_is_match_global(gn, strlen(gn))) return 1;
   }
@@ -19647,6 +19698,12 @@ int disp_raise_no_method_self(Compiler *c, const char *name, const char *head, i
   nt_node_set_arr(nt, em, "parts", parts, 2);
   return disp_raise_with(c, name, em, ar, vcall);
 }
+int disp_raise_no_method_recv_desc(Compiler *c, const char *name, const char *head, int ar, int vcall) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int em = ast_str(nt, head);
+  nt_node_set_int(nt, em, "disp_recv_desc", 1);
+  return disp_raise_with(c, name, em, ar, vcall);
+}
 
 /* `callee(<args>)`, a dispatcher arm's call: the dispatcher's ar required
    parameters (__cond0, ...), or with ar -1 `*__condr, **__condk`, passed
@@ -20289,7 +20346,13 @@ int desugar_conditional_defs(Compiler *c) {
     }
     /* a class's or module's hook (included, inherited, method_added and
        the like) left undefined is the core's, a no-op: super reaches it */
-    int els = g[0].cm && is_module_hook_name(base) ? disp_super_call(nt, ar, blk) : disp_raise_no_method(c, base, msg, ar, 0);
+    int els;
+    if (g[0].cm && is_module_hook_name(base)) els = disp_super_call(nt, ar, blk);
+    else if (!g[0].cm && (!cn || is_object_root(cn))) {
+      snprintf(msg, sizeof msg, "undefined method '%s' for ", base);
+      els = disp_raise_no_method_recv_desc(c, base, msg, ar, 0);
+    }
+    else els = disp_raise_no_method(c, base, msg, ar, 0);
     /* a module that answers its own defs (module_function, extend self):
        the dispatcher runs on the module or on an includer's object, and
        CRuby's NoMethodError names the one it ran on */
@@ -22839,7 +22902,7 @@ int desugar_builtin_enum_calls(Compiler *c) {
        sets the flag): the copy's each walks forwards, and would answer the
        first match where the last one is wanted */
     if (nt_int(nt, id, "rfind", 0)) continue;
-    int ok = 0;
+    int ok = 0, cls_arm = 0;
     /* an Enumerator over a generator is driven lazily through #next by the
        typed emitter of these names, which is what lets a prefix be taken
        from an infinite one (or a search on one to terminate at all); the
@@ -22863,9 +22926,10 @@ int desugar_builtin_enum_calls(Compiler *c) {
     if (range_own && nt_ref(nt, id, "block") < 0 &&
         !(an_enum_prog_method(c, name) && !builtin_method_known("Range", name))) continue;
     /* the Range arm of a boxed receiver's minmax (range_arm below), and the
-       OpenStruct arm (os_arm): the poly dispatch answers them, off the
-       endpoints or with the member */
-    if (nt_int(nt, id, "enum_range_own", 0) || nt_int(nt, id, "enum_os_own", 0)) continue;
+       OpenStruct arm (os_arm), and the Module arm (cls_arm): the poly
+       dispatch answers them, off the endpoints, with the member or by the
+       class method */
+    if (nt_int(nt, id, "enum_range_own", 0) || nt_int(nt, id, "enum_os_own", 0) || nt_int(nt, id, "enum_cls_own", 0)) continue;
     /* minmax's blockless form on an Array or a Hash keeps its dedicated
        C routine (sp_XArray_min/_max, called once each, no per-element
        nullable-int/GC-root bookkeeping): measured ~80% slower as a
@@ -23006,11 +23070,10 @@ int desugar_builtin_enum_calls(Compiler *c) {
        `Object.const_get` hands out) whose class has its own class method of
        the name answers that method: the call is left as written, for the
        poly dispatch's class arm. Rewritten, `klass.find(id)` walked the
-       class's #each (NoMethodError) or was refused. */
-    else if (rt == TY_POLY && poly_recv_cmethod_answers(c, id, nt_str(nt, id, "orig_name") ? nt_str(nt, id, "orig_name") : name)) {
-      if (enum_unrename(nt, id)) changed = 1;
-      continue;
-    }
+       class's #each (NoMethodError) or was refused. Any other value it holds
+       takes the builtin's copy, behind a Module test (cls_arm, below). */
+    else if (rt == TY_POLY && poly_recv_cmethod_answers(c, id, nt_str(nt, id, "orig_name") ? nt_str(nt, id, "orig_name") : name))
+      ok = cls_arm = 1;
     else if (rt == TY_POLY) ok = 1;   /* a class of its own definition is dispatched below */
     if (!ok) continue;
     /* after the fixpoint (an_phase_enum_late) only a block the program
@@ -23156,10 +23219,19 @@ int desugar_builtin_enum_calls(Compiler *c) {
        its OpenStruct arm left to the poly dispatch, which reads the member.
        Beside a class's own method or a reopening's, the OpenStruct takes the
        generic arm, as before. */
-    int os_arm = rt == TY_POLY && !safe_nav && ndef == 0 && !wo_arm && !scal_arm && !own_arm &&
+    int os_arm = rt == TY_POLY && !safe_nav && ndef == 0 && !wo_arm && !scal_arm && !own_arm && !cls_arm &&
                  ostruct_member_read(c, id, rt);
+    /* A Class value whose class method of the name answers (cls_arm): the
+       Range arm's shape,
+         __r.is_a?(Module) ? __r.m : generic
+       its Module arm left to the poly dispatch, which arms the class
+       methods. Beside any other arm the call is left as written, as before. */
+    if (cls_arm && (ndef > 0 || safe_nav || range_arm || wo_arm || scal_arm || own_arm)) {
+      if (enum_unrename(nt, id)) changed = 1;
+      continue;
+    }
     int own_stmts = -1;   /* the statements the generic call sits in, for own_arm */
-    if (ndef > 0 || safe_nav || range_arm || wo_arm || scal_arm || own_arm || os_arm) {
+    if (ndef > 0 || safe_nav || range_arm || wo_arm || scal_arm || own_arm || os_arm || cls_arm) {
       char rn[64]; snprintf(rn, sizeof rn, "__enumrecv_%s", comp_node_tag(c, id));
       int w = nt_new_node(nt, "LocalVariableWriteNode");
       int own = nt_new_node(nt, "CallNode");
@@ -23192,7 +23264,8 @@ int desugar_builtin_enum_calls(Compiler *c) {
       if (own_only) pred = enum_owner_chain(c, rn, qn, blk >= 0);
       else if (!safe_nav) pred = range_arm ? enum_is_a_named(c, rn, "Range")
                           : wo_arm ? enum_array_not_own(c, rn, wo_cls, defcls, exact, wo_nd)
-                          : os_arm ? enum_is_a_named(c, rn, "OpenStruct") : enum_is_a_chain(c, rn, defcls, exact, ndef);
+                          : os_arm ? enum_is_a_named(c, rn, "OpenStruct")
+                          : cls_arm ? enum_is_a_named(c, rn, "Module") : enum_is_a_chain(c, rn, defcls, exact, ndef);
       /* an OpenStruct joins the Range arm, which the poly dispatch answers */
       if (os_arm && range_arm && pred >= 0) {
         int osn = enum_is_a_named(c, rn, "OpenStruct");
@@ -23290,7 +23363,8 @@ int desugar_builtin_enum_calls(Compiler *c) {
         nt_node_set_ref(nt, own, "receiver", ownr);
         /* the class's method: a user arm; a Range's or an OpenStruct's, the
            poly dispatch's; with_object as written, for what is no Enumerator */
-        nt_node_set_int(nt, own, range_arm ? "enum_range_own" : wo_arm ? "enum_wo_own" : os_arm ? "enum_os_own" : "enum_own", 1);
+        nt_node_set_int(nt, own, range_arm ? "enum_range_own" : wo_arm ? "enum_wo_own" : os_arm ? "enum_os_own"
+                                 : cls_arm ? "enum_cls_own" : "enum_own", 1);
         if (args >= 0) nt_node_set_ref(nt, own, "arguments", args);
         if (blk >= 0) nt_node_set_ref(nt, own, "block", blk);
         nt_node_set_arr(nt, wo_arm ? es : ts, "body", &own, 1);
@@ -25403,6 +25477,7 @@ int desugar_builtin_iter_block_shapes(Compiler *c) {
       if (s.O == 0 && s.Q == 0 && !splat && m != 1 && !ty_is_hash(rt) && !via_enum && rest_bound && !extras) continue;
       if (s.O == 0 && s.Q == 0 && splat && !hash_pair && !dyn && rest_bound && !extras && !conv) continue; }
     if (plain && !dyn && !extras && !conv) continue;
+    int dyn_conv = dyn == 2 && !via_enum && cplan_any_to_ary(c);
 
     BsB b = { nt, 1, blk };
     int base = nt->count;
@@ -25429,6 +25504,21 @@ int desugar_builtin_iter_block_shapes(Compiler *c) {
     }
     else if (dyn == 0) np = bs_bind_static(&b, &s, argn, m, 0, pro);
     else if (dyn == 1) np = bs_bind_dynamic(&b, &s, argn[0], 0, pro);
+    else if (dyn_conv) {
+      /* a value of unknown class may be an object of the program's whose
+         to_ary takes it apart, as CRuby's yield of one value to several
+         parameters converts it (rb_check_array_type): `__bsc =
+         Array.try_convert(v)`, spread when it answers an Array */
+      int dw[16], sw[16];
+      int nd = bs_bind_dynamic(&b, &s, cname, 1, dw);
+      int ns = bs_bind_static(&b, &s, argn, 1, 0, sw);
+      int cr = bs_new(&b, "ConstantReadNode");
+      if (cr >= 0) nt_node_set_str(nt, cr, "name", "Array");
+      int va = bs_read(&b, argn[0]);
+      int tc = cr >= 0 ? bs_call(&b, cr, "try_convert", &va, 1) : -1;
+      pro[np++] = bs_write(&b, cname, tc);
+      pro[np++] = bs_if(&b, bs_read(&b, cname), dw, nd, sw, ns);
+    }
     else {
       int dw[16], sw[16];
       int nd = bs_bind_dynamic(&b, &s, argn[0], 1, dw);
@@ -25459,7 +25549,7 @@ int desugar_builtin_iter_block_shapes(Compiler *c) {
       LocalVar *lv = scope_local_intern(bs, argn[k]);
       if (lv) lv->is_block_param = 1;
     }
-    if (conv) scope_local_intern(bs, cname);
+    if (conv || dyn_conv) scope_local_intern(bs, cname);
     /* the original names are plain locals now, and one nothing reads still
        needs its slot for the prologue's write */
     for (int i = 0; i < s.P; i++) scope_local_intern(bs, nt_str(nt, s.pre[i], "name"));
@@ -31810,16 +31900,32 @@ int desugar_user_send_others(Compiler *c) {
  * A receiver that is read again in each place (self, a local, an ivar). */
 
 int object_instance_method_name(const char *n);
-/* Does every object answer nm without method_missing: a top-level def
-   (Object's, answered ahead of method_missing, unless it is private to the call: an explicit receiver does not
-   find it, cplan_top_def_closed) or a module the top level
-   includes, where reaches says the objects asked about have Object on their
-   chain (cplan_self_reaches_object), else Object's or Kernel's method? The
-   part of mm_answers that asks nothing else of the class. */
-int mm_object_answers(Compiler *c, int id, const char *nm, int reaches) {
-  if (reaches && ((call_target(c, id, -1, nm, CT_TOP, NULL) >= 0 && !cplan_top_def_closed(c, id, nm)) || cplan_object_include_method(c, nm) >= 0)) return 1;
+/* Does every object answer nm without method_missing by a method CRuby gives it: Object's or Kernel's? */
+static int mm_object_builtin_answers(const char *nm) {
   for (int i = 0; object_methods[i]; i++) if (sp_streq(nm, object_methods[i])) return 1;
   return object_instance_method_name(nm) || builtin_object_method_known(nm) || is_kernel_module_function(nm);
+}
+/* Does self (an instance of a class, a class value's side, or BARE_SELF_ANY for every object that reaches Object)
+   answer nm without method_missing past its own chain: a method of the roots every object has, a top-level def among
+   them, as the bare-call owner finds it (cplan_root_answers), else Object's or Kernel's method? The part of
+   mm_answers that asks nothing else of the class; the call's visibility is the caller's to ask, but a private
+   top-level def a call that enforces visibility cannot reach answers none (cplan_top_def_closed), and a reopened
+   Object's or Kernel's def the load record cannot place before the call (elab_def_before_call) is not known to
+   answer it yet: self's method_missing keeps the call. Of the roots' answer for self, ra (cplan_root_answers, its
+   method mi), which the caller asked. */
+static int mm_object_answers_of(Compiler *c, int id, const char *nm, int ra, int mi) {
+  int oc = comp_core_class(c, CORE_OBJECT), kc = comp_core_class(c, CORE_KERNEL);
+  if (cplan_top_def_closed(c, id, nm) || !ra) return mm_object_builtin_answers(nm);
+  int cls = mi >= 0 ? c->scopes[mi].class_id : -1, def = mi >= 0 ? c->scopes[mi].def_node : -1;
+  /* (a Kernel reopening's def hoisted to the top level, kernel_def, is the reopening's) */
+  int reopen = cls >= 0 ? cls == oc || cls == kc : def >= 0 && nt_int(c->nt, def, "kernel_def", 0);
+  if (id >= 0 && reopen && !elab_def_before_call(c, id, def)) return mm_object_builtin_answers(nm);
+  return 1;
+}
+/* See analyze_internal.h. */
+int mm_object_answers(Compiler *c, int id, const char *nm, int self, int roots_none) {
+  int mi = -1, ra = !roots_none && cplan_root_answers(c, id, self, nm, &mi);
+  return mm_object_answers_of(c, id, nm, ra, mi);
 }
 /* The builtin whose methods stand above class k's chain: the one the
    chain's root reopens (under a program's `class String`, a String subclass's
@@ -31842,8 +31948,9 @@ static int mm_defines(Compiler *c, int id, int k, const char *nm) {
   return setter_base_name(nm, base, sizeof base) && call_attr_target(c, id, k, base, CT_ATTR | CT_WRITER, NULL);
 }
 /* Does class k answer nm without method_missing: a method or an accessor of
-   its chain, or a method every object has? */
-int mm_answers(Compiler *c, int id, int k, const char *nm) {
+   its chain, or a method every object has? roots_none: the caller found that
+   the roots answer nm for k with nothing (cplan_root_answers). */
+int mm_answers(Compiler *c, int id, int k, const char *nm, int roots_none) {
   MethodLookup ml = { .def_class = -1 };
   /* (a call on self or a send reaches a private method or a protected one, and a public_send only a public one) */
   int r = nt_ref(c->nt, id, "receiver"), pub = nt_str(c->nt, id, "vis_enforce") != NULL;
@@ -31865,11 +31972,17 @@ int mm_answers(Compiler *c, int id, int k, const char *nm) {
   /* (an Object method the class makes private or protected, `private :to_s`, answers no public_send or call on
      another receiver: method_missing does) */
   if (vis != SP_VIS_PUBLIC) return 0;
-  if (!cplan_self_reaches_object(c, k)) {
-    if (cplan_class_kernel(c, k) != KERN_LACKS) return mm_object_answers(c, id, nm, 0);
-    return basicobject_own_method(nm);
-  }
-  return mm_object_answers(c, id, nm, 1);
+  /* (a blank slate, a class under BasicObject, that has no Kernel answers only BasicObject's own methods; one
+     that has Kernel answers Kernel's, and the roots, below, answer it nothing) */
+  if (!cplan_self_reaches_object(c, k) && cplan_class_kernel(c, k) == KERN_LACKS) return basicobject_own_method(nm);
+  int mi = -1, ra = !roots_none && cplan_root_answers(c, id, k, nm, &mi);
+  if (!mm_object_answers_of(c, id, nm, ra, mi)) return 0;
+  /* (nor does a method of the roots that is private to the call, or protected where the caller's self, which is an
+     Object wherever its chain reaches Object, cannot call it) */
+  int oc = comp_core_class(c, CORE_OBJECT);
+  if (any_vis || oc < 0 || !ra) return 1;
+  int rv = cplan_method_vis(c, id, oc, nm, CPV_ROOT, NULL);
+  return rv == SP_VIS_PUBLIC || (rv == SP_VIS_PROTECTED && !pub && cplan_bare_reaches_object(c, id));
 }
 int mm_builtin_above_answers(Compiler *c, int k, const char *nm, int own) {
   int bp = k >= 0 ? mm_builtin_above(c, k) : -116;
@@ -32467,7 +32580,10 @@ int mm_chain(Compiler *c, int mi) {
 static int mm_bare_self_may_be(Compiler *c, int id, int cls) {
   if (!nt_vcall(c->nt, id)) return 0;
   int base = ie_receiverless_self_class_of(c, id);
-  return base < 0 || base >= c->nclasses || base == cls || comp_class_is_module(c, &c->classes[base]) || is_descendant(c, cls, base);
+  const Scope *s = comp_scope_of(c, id);
+  /* (in a method of the roots, cplan_root_scope, any object) */
+  return base < 0 || base >= c->nclasses || base == cls || comp_class_is_module(c, &c->classes[base]) || is_descendant(c, cls, base) ||
+         (s && ie_block_self_class_of(c, id) == -1 && cplan_root_scope(c, (int)(s - c->scopes)));
 }
 int mm_made_after_a_call(Compiler *c, const char *name, int own, int cls) {
   int def = c->scopes[own].def_node;
@@ -32889,7 +33005,7 @@ static int mm_bk_has_hook(Compiler *c, int id, const ClsSet *set, const char *nm
   for (int k = 0; k < CORE_N; k++) {
     if (!other && !cls_bk_has(set, k)) continue;
     int ci = comp_core_class(c, k);
-    if (ci >= 0 && ci < c->nclasses && mm_user(c, id, ci) >= 0 && !mm_answers(c, id, ci, nm)) return 1;
+    if (ci >= 0 && ci < c->nclasses && mm_user(c, id, ci) >= 0 && !mm_answers(c, id, ci, nm, 0)) return 1;
   }
   return 0;
 }
@@ -32907,7 +33023,7 @@ int desugar_missing_method_calls(Compiler *c) {
   for (int k = 0; k < c->nclasses && !mm_any; k++) mm_any = mm_user(c, -1, k) >= 0;
   if (!mm_any && !str_missing) return 0;
   unsigned long long work = nt_work_now();
-  int n0 = nt->count, changed = 0, *parent = NULL;
+  int n0 = nt->count, changed = 0, *parent = NULL, *rsel = NULL, rcap = 0;
   cplan_chain_undef_hold(1);
   c->an.ivn_entries_hold = 1;
   /* (and the load record: a split adds nodes but moves no statement, so
@@ -32947,11 +33063,14 @@ int desugar_missing_method_calls(Compiler *c) {
        and taking them for missing split them again each round) */
     int reaches_obj = mm_site_reaches_object(c, id);
     int bare = r < 0 || nt_kind(nt, r) == NK_SelfNode;
-    int object_answers = reaches_obj || bare ? mm_object_answers(c, id, nm, reaches_obj) : basicobject_own_method(nm);
-    /* (unless a class may make the name private or protected and the call is a public_send or on another receiver:
+    int object_answers = reaches_obj ? mm_object_answers(c, id, nm, BARE_SELF_ANY, 0)
+                         : bare      ? mm_object_builtin_answers(nm)
+                                     : basicobject_own_method(nm);
+    /* (unless a class may hide the name from the call, by an undef_method, or by making it private or protected where
+       the call is a public_send or on another receiver, or Kernel's function is closed to it, cplan_kernel_fn_closed:
        method_missing takes such a call) */
-    if (object_answers && (nt_str(nt, id, "vis_enforce") || (r >= 0 && nt_kind(nt, r) != NK_SelfNode)) &&
-        (elab_method_may_be_hidden(c, nm) || cplan_kernel_fn_closed(c, id, -1, nm)))
+    if (object_answers &&
+        (elab_method_may_be_hidden(c, nm, !nt_str(nt, id, "vis_enforce") && bare) || cplan_kernel_fn_closed(c, id, -1, nm)))
       object_answers = 0;
     int top_closed = !object_answers && cplan_top_def_closed(c, id, nm);
     if (object_answers && !str_missing) continue;
@@ -32959,13 +33078,23 @@ int desugar_missing_method_calls(Compiler *c) {
     /* (a dynamic send's arm: a name no class defines is the switch's default arm, method_missing already) */
     int dyn = nt_int(nt, id, "dyn_arm", 0);
     int miss[16], nmiss = 0, others = 0, reread = 0, str_mi = -1, bk_only = 0;
-    int own_vis = 0, typed_builtin = 0, non_nil_lit = 0;
+    int own_vis = 0, typed_builtin = 0, non_nil_lit = 0, root_split = 0;
     int str_arm = 0, str_guard = -1, hook_guard = -1;
     int a = nt_ref(nt, id, "arguments"), blk = nt_ref(nt, id, "block");
     /* (`self.m` in a block the map runs on one class asks that class, as a bare `m` there does: its self is typed boxed) */
-    int ie_self = r >= 0 && nt_kind(nt, r) == NK_SelfNode && (ie_block_self_class_of(c, id) >= 0 || r >= c->cls_fact_n);
+    /* (in a method of the roots every object has, cplan_root_selves, a bare call the reopen pass gave its `self.`
+       (nt_self_receiver_made) is the bare call it was, asked where no root answers it; where a root's own
+       method_missing answers main, standing for the builtins' values, every object reaches it and the call's own
+       dispatch takes it) */
+    int nmm = 0, nroot = !object_answers && (r < 0 || nt_self_receiver_made(nt, id)) ? cplan_root_selves(c, id, &rsel, &rcap, &nmm) : -1;
+    if (nroot >= 0) {
+      BareKind mk = cplan_bare_arm(c, id, BARE_SELF_MAIN).kind;
+      if (mk == BA_MM || mk == BA_HELD) nroot = -1;
+    }
+    int made = r >= 0 && nroot >= 0;
+    int ie_self = r >= 0 && nt_kind(nt, r) == NK_SelfNode && (ie_block_self_class_of(c, id) >= 0 || r >= c->cls_fact_n || made);
     /* (a variable-like call's error is NameError's: a method_missing's super into BasicObject's tells it by the reason) */
-    int vcall_site = r < 0 && nt_ref(nt, id, "arguments") < 0 && nt_vcall(nt, id), why = vcall_site ? MM_WHY_VCALL : MM_WHY_NONE;
+    int vcall_site = (r < 0 || made) && nt_ref(nt, id, "arguments") < 0 && nt_vcall(nt, id), why = vcall_site ? MM_WHY_VCALL : MM_WHY_NONE;
     if (r < 0 || ie_self) {
       if (object_answers) continue;
       /* a receiverless call: self is the method's class or a subclass, or
@@ -32982,10 +33111,16 @@ int desugar_missing_method_calls(Compiler *c) {
       if (!ss || (ieb < 0 && (ss->is_cmethod || !ss->name))) continue;
       int base = ieb >= 0 ? ieb : ie_receiverless_self_class_of(c, id);
       if (base < 0 || base >= c->nclasses) continue;
-      for (int k = 0; k < c->nclasses && nmiss >= 0; k++) {
-        if (k != base && !is_descendant(c, k, base)) continue;
-        if (comp_class_is_module(c, &c->classes[k])) continue;
-        int mu = mm_answers(c, id, k, nm) && !mm_kernel_closed(c, id, k, nm) ? -1 : mm_user(c, id, k);
+      /* (in a method of the roots every object has, self is any program class's instance, main or a builtin's value:
+         the owner's arm for the instances of each class with a method_missing says where it answers, BA_MM, and the
+         call stays for the rest) */
+      if (nroot >= 0) others = 1, root_split = 1;
+      for (int i = 0; i < (nroot >= 0 ? nmm : c->nclasses) && nmiss >= 0; i++) {
+        int k = nroot >= 0 ? rsel[i] : i;
+        if (nroot < 0 && ((k != base && !is_descendant(c, k, base)) || comp_class_is_module(c, &c->classes[k]))) continue;
+        int mu = mm_answers(c, id, k, nm, 0) && !mm_kernel_closed(c, id, k, nm) ? -1 : mm_user(c, id, k);
+        /* (a root's own method_missing, which every object reaches, the call's own dispatch takes) */
+        if (nroot >= 0 && mu >= 0 && cplan_root_scope(c, mu)) mu = -1;
         /* (nor a hook a reopening makes past where a bare call may first run: the call's own NameError, as the call
            plan's arms have it, mm_made_after_a_call) */
         if (mu < 0 || (vcall_site && mm_made_after_a_call(c, nm, mu, k))) { others = 1; continue; }
@@ -33028,7 +33163,7 @@ int desugar_missing_method_calls(Compiler *c) {
           int bk = comp_core_class(c, bcores[bi]);
           if (bk < 0) { others = 1; continue; }
           if (str_arm && bk == str_class) continue;
-          if (mm_answers(c, id, bk, nm)) { others = 1; continue; }
+          if (mm_answers(c, id, bk, nm, 0)) { others = 1; continue; }
           if (top_closed && cplan_class_name_entry(c, id, bk, nm) != -1) {
             if (cplan_class_name_entry(c, id, bk, nm) == SP_VIS_PUBLIC) { others = 1; continue; }
             own_vis = 1;
@@ -33044,7 +33179,7 @@ int desugar_missing_method_calls(Compiler *c) {
         for (int k = cls_set_next(set, -1); k >= 0; k = cls_set_next(set, k)) {
           if (str_arm && k == str_class) continue;
           if (k >= c->nclasses) { others = 1; continue; }
-          if (mm_answers(c, id, k, nm) && !mm_kernel_closed(c, id, k, nm)) { others = 1; continue; }
+          if (mm_answers(c, id, k, nm, 0) && !mm_kernel_closed(c, id, k, nm)) { others = 1; continue; }
           if (top_closed && cplan_class_name_entry(c, id, k, nm) != -1) {
             /* (a public entry: k answers, not its hook; a private or protected one is the visibility rules' split, whole) */
             if (cplan_class_name_entry(c, id, k, nm) == SP_VIS_PUBLIC) { others = 1; continue; }
@@ -33062,7 +33197,7 @@ int desugar_missing_method_calls(Compiler *c) {
               if (!cls_bk_has(set, cs)) continue;
               int bk = comp_core_class(c, cs);
               if (bk < 0 || bk >= c->nclasses ||
-                  mm_answers(c, id, bk, nm) ||
+                  mm_answers(c, id, bk, nm, 0) ||
                   (top_closed && cplan_class_name_entry(c, id, bk, nm) == SP_VIS_PUBLIC) ||
                   mm_user(c, id, bk) < 0 ||
                   (top_closed && (cplan_mm_is_default(c, mm_user(c, id, bk)) || mm_super_renames(c, mm_user(c, id, bk)))) ||
@@ -33075,7 +33210,7 @@ int desugar_missing_method_calls(Compiler *c) {
             if (cs < 0 || cs == CORE_OBJECT || cs == CORE_BASIC_OBJECT) continue;
             if ((str_arm && k == str_class) || cls_set_has(set, k)) continue;
             if (!cls_fact_may_hold_builtin(c, fr, cs)) continue;
-            if (mm_answers(c, id, k, nm)) continue;
+            if (mm_answers(c, id, k, nm, 0)) continue;
             if (top_closed && cplan_class_name_entry(c, id, k, nm) != -1) {
               if (cplan_class_name_entry(c, id, k, nm) == SP_VIS_PUBLIC) continue;
               own_vis = 1;
@@ -33268,7 +33403,9 @@ int desugar_missing_method_calls(Compiler *c) {
         if (blk < n0) parent[blk] = mm;
       }
       replacement = mm_if_call(nt, id, pred, mm, replacement, &es);
-      if (top_closed) nt_node_set_int(nt, replacement, "mm_if", 1);   /* (typed boxed where its arms only raise: infer_if_unless) */
+      /* (typed boxed where its arms only raise: infer_if_unless; so is a root method's, whose copy for a module
+         Object includes has a self of the module's, which neither arm answers) */
+      if (top_closed || root_split) nt_node_set_int(nt, replacement, "mm_if", 1);
     }
     if (str_pred >= 0) {
       int dispatch = -1;
@@ -33340,6 +33477,7 @@ int desugar_missing_method_calls(Compiler *c) {
   free(g_mm_sends.n);
   g_mm_sends = (MmSends){ 0 };
   free(parent);
+  free(rsel);
   nt_work_step("desugar_missing_method_calls", work);
   return changed;
 }

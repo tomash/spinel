@@ -706,6 +706,13 @@ int is_find_or_take_while(const char *n) {
   return sp_streq(n, "find") || sp_streq(n, "detect") || sp_streq(n, "take_while");
 }
 
+/* each_slice each_cons each_with_index find_index: the Enumerable names
+   whose blockless Enumerator, or value search, a program Enumerable answers
+   by running its #each only as far as it is read (__to_enum_each) */
+int is_each_gen_reader(const char *n) {
+  return n && (is_each_window(n) || sp_streq(n, "each_with_index") || sp_streq(n, "find_index"));
+}
+
 int is_membership_alias(const char *n) {
   return sp_streq(n, "include?") || sp_streq(n, "member?");
 }
@@ -2828,6 +2835,13 @@ const char *builtin_singleton_owner(const char *cls, const char *name) {
   if (!t || !(t->flags & must)) return NULL;
   return bmt_singleton_chain(t, name, must, &who) > 0 ? who : NULL;
 }
+/* See builtin_names.h. */
+int builtin_singleton_undefines(const char *cls, const char *name) {
+  const BuiltinMethodTable *t = cls && name ? bmt_find(cls) : NULL;
+  unsigned must = bmt_loaded();
+  if (!t || t->module || !(t->flags & must)) return 0;
+  return bmt_singleton_chain(t, name, must, NULL) < 0;
+}
 
 /* Does an ancestor of builtin class cls ahead of root (NULL: any ancestor) own instance method m, of any
    visibility (a lookup finds a private builtin method first too), in a library the program has (none, or one
@@ -3522,8 +3536,9 @@ static const LowerRow lower_rows[] = {
   /* Array#index with a block and no argument is find_index */
   { LR_INDEX_BLOCK, "index", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK | LR_NO_ARGS, 0, 0, 0,
     "find_index", "builtins/enumerable" },
-  /* a stored Enumerator's with_object(memo) { } is each_with_object */
-  { LR_WITH_OBJECT, "with_object", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK, 0, 0, 0,
+  /* a stored Enumerator's with_object(memo), with a block or without one,
+     is each_with_object */
+  { LR_WITH_OBJECT, "with_object", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, 0, 0, 0, 0,
     "each_with_object", "builtins/enumerable" },
   /* to_set is Set.new(recv.to_a) */
   { LR_TO_SET, "to_set", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, "Set", "set" },
@@ -3829,6 +3844,10 @@ int synth_stands_for(const char *name, int i, const char **proto) {
   if (sp_streq(name, "__noarg to_s")) stands = i == 0 ? "to_s" : NULL;
   else if (sp_streq(name, "__noarg inspect")) stands = i == 0 ? "inspect" : NULL;
   else if (sp_streq(name, "__enum_to_a")) stands = i == 0 ? "each" : i == 1 ? "to_a" : i == 2 ? "deconstruct" : NULL;
+  /* the generator over #each (synth_to_enum_generators): the boxed
+     receiver's first, take, include? and lazy run it (sp_obj_each_gen) */
+  else if (sp_streq(name, "__to_enum_each"))
+    stands = i == 0 ? "first" : i == 1 ? "take" : i == 2 ? "include?" : i == 3 ? "member?" : i == 4 ? "lazy" : NULL;
   if (stands && proto) *proto = stands;
   return stands != NULL;
 }

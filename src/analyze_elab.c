@@ -1280,6 +1280,9 @@ static int lr_plan_place(Compiler *c, int id, int depth) {
    which is asked of the map as it is */
 int elab_plan_enter(Compiler *c, int id) {
   LoadRecord *r = lr_get(c);
+  /* (while the registration's walk makes the map there is none to copy:
+     the asks read the map as the walk has made it so far) */
+  if (r->walk) return 0;
   if (!r->plan_made) {
     elab_fresh(c);
     r->plan.st = lr_dup(r->st, sizeof *r->st * (size_t)r->nst); r->plan.nst = r->plan.cst = r->nst;
@@ -1917,6 +1920,65 @@ int elab_class_ref_at(Compiler *c, int node, int *core) {
   /* (asked again: the answer's own asks can renew the memo under the one taken above; an unplaced node's unknown is not kept, since a later placement can answer it) */
   if (memo && framed && ci >= LR_BUILTIN && co >= -1 && (memo = lr_cref_memo(c)) && node < r->ncref) { memo[2 * node] = ci - LR_BUILTIN + 1; memo[2 * node + 1] = co + 2; }
   return ci;
+}
+
+static int lr_path_names_none(Compiler *c, int node, int *scope) {
+  const NodeTable *nt = c->nt;
+  const LrDef *d = NULL;
+  int par = nt_ref(nt, node, "parent");
+  if (par < 0 || !nt_is_const_ref_kind(nt_kind(nt, par))) return 0;
+  int pc = lr_class_ref_at(c, par, NULL);
+  /* (a builtin's scope holds constants the record does not list) */
+  if (pc < 0 || pc >= c->nclasses || c->classes[pc].def_node < 0 || c->classes[pc].is_builtin_const ||
+      is_builtin_class_name(c->classes[pc].name) || is_builtin_module_name(c->classes[pc].name)) return 0;
+  const char *nm = lr_written_name(nt, node);
+  if (!nm) return 0;
+  LoadPoint p = elab_point_of(c, lr_anchor(c, node));
+  if (lr_const_in(c, pc, nm, p, 1, 0, &d, 0, LR_KEY_EITHER) != ELAB_NO) return 0;
+  /* a class's ancestors go on past Object to the modules Object includes
+     (Kernel, a top-level include), whose constants a scoped read finds:
+     settled only where Object's whole lookup, Kernel's among it, lacks
+     the name too */
+  if (!comp_class_is_module(c, &c->classes[pc])) {
+    if (lr_const_in(c, LR_MAIN, nm, p, 1, 1, &d, 0, LR_KEY_EITHER) != ELAB_NO) return 0;
+    int kk = comp_core_class(c, CORE_KERNEL);
+    if (kk >= 0 && lr_const_in(c, kk, nm, p, 1, 0, &d, 0, LR_KEY_EITHER) != ELAB_NO) return 0;
+  }
+  /* (a path write of the name, `A::B::Err = v`, places it where the
+     record's tables may not show: not settled) */
+  static const NodeKind pw[] = { NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantPathAndWriteNode,
+                                 NK_ConstantPathOperatorWriteNode };
+  for (int i = 0; i < 4; i++)
+    NT_FOREACH_KIND(nt, pw[i], w) {
+      int t = nt_ref(nt, w, "target");
+      const char *tn = t >= 0 ? lr_written_name(nt, t) : NULL;
+      if (tn && sp_streq(tn, nm)) return 0;
+    }
+  NT_FOREACH_KIND(nt, NK_ConstantPathTargetNode, t) {
+    const char *tn = lr_written_name(nt, t);
+    if (tn && sp_streq(tn, nm)) return 0;
+  }
+  /* (and one a desugar dropped, keeping its target: a self-alias
+     `Other::Path::C = remove_const(:C)`) */
+  NT_FOREACH_KIND(nt, NK_NilNode, w) {
+    int t = (int)nt_int(nt, w, "dropped_target", -1);
+    const char *tn = t >= 0 ? lr_written_name(nt, t) : NULL;
+    if (tn && sp_streq(tn, nm)) return 0;
+  }
+  *scope = pc;
+  return 1;
+}
+int elab_path_names_none(Compiler *c, int node, int *scope) {
+  *scope = -1;
+  if (node < 0 || node >= c->nt->count || nt_kind(c->nt, node) != NK_ConstantPathNode) return 0;
+  LoadRecord *r = lr_get(c);
+  if (!r->recorded || r->walk || r->plan_depth) return lr_path_names_none(c, node, scope);
+  int ans = 0;
+  if (elab_plan_enter(c, node)) {
+    ans = lr_path_names_none(c, node, scope);
+    elab_plan_leave(c);
+  }
+  return ans;
 }
 
 /* The classes the constant a read names may hold where the record cannot
@@ -7639,14 +7701,14 @@ int elab_method_may_be_protected(Compiler *c, const char *name) {
 }
 
 /* See analyze.h. */
-int elab_method_may_be_hidden(Compiler *c, const char *name) {
+int elab_method_may_be_hidden(Compiler *c, const char *name, int on_self) {
   LoadRecord *r = c->lrec;
   if (!r || !r->recorded) return 1;
   const LrVers *x = name ? lr_vers(r, name) : NULL;
   for (int i = x ? x->first : -1; i >= 0; i = r->hist[i].nlink)
     for (int j = 0; j < r->hist[i].n; j++) {
       const LrDef *v = &r->hist[i].v[j];
-      if (v->kind != LR_UNDEF && v->kind != LR_REMOVE && v->vis != SP_VIS_PUBLIC) return 1;
+      if (v->kind == LR_UNDEF || v->kind == LR_REMOVE ? 1 : !on_self && v->vis != SP_VIS_PUBLIC) return 1;
     }
   return 0;
 }
@@ -7742,6 +7804,9 @@ void elab_mark_versions(Compiler *c) {
    holds a child it shares with the node that replaced it. */
 const int *elab_node_parents(Compiler *c, int *n) {
   LoadRecord *r = elab_fresh(c);
+  /* (while the registration's walk makes the map, which no build has made
+     yet, the tree's parents: elab_body_self_object) */
+  if (r->walk && !r->up) { *n = c->nt->count; return comp_parent_map(c); }
   *n = r->n;
   return lr_par(c, 0);
 }
