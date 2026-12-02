@@ -9207,6 +9207,8 @@ sp_int sp_rbval_hash_key(sp_RbVal v);
 sp_bool sp_rbval_eql_key(sp_RbVal a, sp_RbVal b);
 extern sp_int (*sp_hash_key_x_fn)(sp_RbVal);           /* lib/sp_poly_cold.c */
 extern sp_bool (*sp_eql_key_x_fn)(sp_RbVal, sp_RbVal);
+extern sp_int (*sp_poly_to_i_big_fn)(sp_RbVal);       /* lib/sp_poly_cold.c */
+sp_int sp_poly_to_i_big(sp_RbVal v);
 sp_int sp_rbval_hash_key_x(sp_RbVal v);
 sp_bool sp_rbval_eql_key_x(sp_RbVal a, sp_RbVal b);
 /* dproc holds a Hash.new{} default block (arbitrary keys), lowered to a C fn
@@ -12942,6 +12944,7 @@ SP_CONSTRUCTOR static void sp_json_install_hooks(void) {
   sp_poly_to_s_fn = sp_poly_to_s;
   sp_hash_key_x_fn = sp_rbval_hash_key_x;
   sp_eql_key_x_fn = sp_rbval_eql_key_x;
+  sp_poly_to_i_big_fn = sp_poly_to_i_big;   /* the Bignum arms of sp_poly_to_i_cold */
   /* JSON.parse builds objects as string-keyed hashes (CRuby returns String
      keys, and this matches a `{ "k" => v }` literal for equality). */
   sp_json_mk_hash_fn = sp_json_new_strhash;
