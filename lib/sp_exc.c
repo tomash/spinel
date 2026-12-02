@@ -715,7 +715,10 @@ void *sp_exc_apply_staged(const char *cls, const char *msg, void *obj) {sp_Strin
   if (sp_pending_exc_flags & 4) e->result = sp_pending_exc_val;
   if (sp_pending_exc_flags & 8) {   /* NameError#name, staged as its text */
     SP_GC_ROOT(e);
-    e->xname = sp_box_sym(sp_json_sym_intern_fn(sp_pending_exc_name));   /* the program's interner */
+    /* the program's interner; a unit without the symbol bank has none and,
+       having no rescue, can never read #name (codegen keeps the bank for one
+       that can), so the name stays unset rather than calling NULL */
+    if (sp_json_sym_intern_fn) e->xname = sp_box_sym(sp_json_sym_intern_fn(sp_pending_exc_name));
   }
   return e;
 }
@@ -1671,7 +1674,7 @@ static void *sp_exc_recover_named(const char *cls, const char *msg) {
   }
   sp_Exception *e = sp_exc_new(cls, msg);   /* launders msg into the GC heap */
   SP_GC_ROOT(e);
-  e->xname = sp_box_sym(sp_json_sym_intern_fn(nb));   /* the program's interner, which its TU installs */
+  if (sp_json_sym_intern_fn) e->xname = sp_box_sym(sp_json_sym_intern_fn(nb));   /* the program's interner, which its TU installs (none: as above) */
   return e;
 }
 /* CRuby's tail format "<message> (<ClassName>)", prefixed by the raising frame
