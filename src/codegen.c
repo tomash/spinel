@@ -24253,6 +24253,22 @@ static void scan_prologue_features(Compiler *c) {
        keep neither bank. (An object Array boxed later in emission implies an
        instantiated class, which turned the banks on above.) */
     if (polyish && nonflat) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
+    /* ...but a program that can catch an exception can read its parts: a
+       NameError's #name is a Symbol (sp_exc stages it through the program's
+       interner, which the symbol bank installs), and a rescued exception's
+       class is named. So a rescue clause, a `rescue` modifier or a read of
+       `$!` keeps the banks; a program without one (an abort-mode MCU
+       program) never sees them and keeps the saving. */
+    if (polyish && !g_emit_sym_rt) {
+      int handler = 0;
+      NT_FOREACH_KIND(nt, NK_RescueNode, h) { (void)h; handler = 1; break; }
+      if (!handler) NT_FOREACH_KIND(nt, NK_RescueModifierNode, h) { (void)h; handler = 1; break; }
+      if (!handler) NT_FOREACH_KIND(nt, NK_GlobalVariableReadNode, g) {
+        const char *gn = nt_str(nt, g, "name");
+        if (gn && (sp_streq(gn, "$!") || sp_streq(gn, "$ERROR_INFO"))) { handler = 1; break; }
+      }
+      if (handler) { g_emit_sym_rt = 1; g_emit_class_names = 1; }
+    }
     if (has_class) g_emit_class_names = 1;
     /* The two banks reference each other through the header's render helpers
        (sp_poly_inspect renders both symbols and class names), so they are
