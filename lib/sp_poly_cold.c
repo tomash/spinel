@@ -3607,17 +3607,14 @@ sp_bool sp_poly_responds_builtin_ex(sp_RbVal v, const char *m, int has_console) 
 
 /* ---- Cold boxed-value and raise helpers (moved from spinel_rt.h) ---- */
 
-sp_int sp_poly_to_i_cold(sp_RbVal v) {
+/* The Bignum arms of sp_poly_to_i_cold, out of line: a Bignum, and a
+   Rational with a Bignum numerator. Reached through sp_poly_to_i_big_fn,
+   which a runtime built with SP_POLY_BASIC leaves NULL until the generic
+   renderer's constructor installs it (lib/spinel_rt.h), so a basic program,
+   which holds no such value, does not link the bigint division and
+   BigRational truncation it names; every other build points it here. */
+sp_int sp_poly_to_i_big(sp_RbVal v) {
   if (v.tag == SP_TAG_BIGINT) return sp_i64_to_int(sp_bigint_to_int((sp_Bigint *)v.v.p));   /* a 32-bit sp_int refuses what does not fit (RangeError); 64-bit keeps its wrap */
-  /* String#to_i as the typed receiver answers it: `_` between digits, and
-     a RangeError past the word where strtoll saturated (#9941) */
-  if (sp_rbval_is_string(v)) {
-    const char *bytes = sp_rbval_string_bytes(v);
-    return sp_str_to_i_cruby(bytes ? bytes : sp_str_empty);
-  }
-  if (v.tag == SP_TAG_BOOL) return v.v.b ? 1 : 0;
-  /* a boxed Rational truncates toward zero, as Rational#to_i does */
-  if (sp_poly_is_rational(v) && v.v.p) { sp_Rational _r = *(sp_Rational *)v.v.p; return _r.den ? _r.num / _r.den : 0; }
   /* A Bignum-numerator Rational truncates toward zero too, but the quotient
      may be wider than the slot. Through sp_brat_to_f and a cast it saturated
      silently, and a negative one landed on INTPTR_MIN -- the nil sentinel --
@@ -3629,6 +3626,30 @@ sp_int sp_poly_to_i_cold(sp_RbVal v) {
     if (sp_bigint_fits_int(q)) return (sp_int)sp_bigint_to_int(q);
     sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
   }
+  return 0;
+}
+#ifdef SP_POLY_BASIC
+sp_int (*sp_poly_to_i_big_fn)(sp_RbVal) = NULL;
+#else
+sp_int (*sp_poly_to_i_big_fn)(sp_RbVal) = sp_poly_to_i_big;
+#endif
+
+sp_int sp_poly_to_i_cold(sp_RbVal v) {
+  if (v.tag == SP_TAG_BIGINT || (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_BIG_RATIONAL && v.v.p)) {
+    if (sp_poly_to_i_big_fn) return sp_poly_to_i_big_fn(v);
+    /* (no hook: a basic program. On its 32-bit targets no Bignum fits sp_int,
+       so this is the answer the full arm gives too) */
+    sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
+  }
+  /* String#to_i as the typed receiver answers it: `_` between digits, and
+     a RangeError past the word where strtoll saturated (#9941) */
+  if (sp_rbval_is_string(v)) {
+    const char *bytes = sp_rbval_string_bytes(v);
+    return sp_str_to_i_cruby(bytes ? bytes : sp_str_empty);
+  }
+  if (v.tag == SP_TAG_BOOL) return v.v.b ? 1 : 0;
+  /* a boxed Rational truncates toward zero, as Rational#to_i does */
+  if (sp_poly_is_rational(v) && v.v.p) { sp_Rational _r = *(sp_Rational *)v.v.p; return _r.den ? _r.num / _r.den : 0; }
   /* a Time read out of a container: its to_i is the epoch second (#3699) */
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_TIME && v.v.p) return (sp_int)((sp_Time *)v.v.p)->tv_sec;
   /* A USER object (builtin-backed ones carry a negative cls_id and are handled
