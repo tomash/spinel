@@ -757,7 +757,10 @@ void *sp_exc_apply_staged(const char *cls, const char *msg, void *obj) {
      can ask for #name, so the name is left unset there. */
   if ((sp_pending_exc_flags & 8) && sp_json_sym_intern_fn) {
     SP_GC_ROOT(e);
-    e->xname = sp_box_sym(sp_json_sym_intern_fn(sp_pending_exc_name));   /* the program's interner */
+    /* the program's interner; a unit without the symbol bank has none and,
+       having no rescue, can never read #name (codegen keeps the bank for one
+       that can), so the name stays unset rather than calling NULL */
+    if (sp_json_sym_intern_fn) e->xname = sp_box_sym(sp_json_sym_intern_fn(sp_pending_exc_name));
   }
   return e;
 }
