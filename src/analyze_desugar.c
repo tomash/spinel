@@ -22262,6 +22262,67 @@ static int spl_time_zone_both(Compiler *c, int id, int recv, const int *fields, 
   nt_node_set_ref(nt, pn, "body", body);
   return pn;
 }
+/* `t.sort(*a, &b)` -- a delegator's forward, after the per-size lowering
+   above -- on a boxed receiver, where b is the method's own block parameter
+   and may be nil: the boxed routes of a method whose block changes what it
+   answers (a comparator) take a block or none, not one that may be either,
+   so the call raised. It becomes `b ? t.sort(.., &b) : t.sort(..)`, each
+   arm a form the routes serve (#13510). */
+static int pmnb_name(const char *nm) {
+  static const char *const names[] = { "sort", "sort!", "min", "max", "minmax", "first", NULL };
+  for (int k = 0; names[k]; k++) if (sp_streq(nm, names[k])) return 1;
+  return 0;
+}
+int desugar_poly_maybe_nil_block(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int changed = 0, n0 = nt->count;
+  for (int id = 0; id < n0; id++) {
+    if (nt_kind(nt, id) != NK_CallNode || nt_int(nt, id, "pmnb_done", 0)) continue;
+    const char *nm = nt_str(nt, id, "name");
+    int recv = nt_ref(nt, id, "receiver"), blk = nt_ref(nt, id, "block");
+    if (!nm || recv < 0 || blk < 0 || !pmnb_name(nm) || nt_kind(nt, blk) != NK_BlockArgumentNode) continue;
+    int bx = nt_ref(nt, blk, "expression");
+    if (bx < 0 || nt_kind(nt, bx) != NK_LocalVariableReadNode) continue;
+    Scope *ms = comp_scope_of(c, id);
+    const char *bn = nt_str(nt, bx, "name");
+    if (!ms || !ms->blk_param || !bn || !sp_streq(bn, ms->blk_param)) continue;
+    if (!spl_pure_recv(nt, recv) || infer_type(c, recv) != TY_POLY || an_user_defines_method(c, nm)) continue;
+    int argc = 0; const int *av = nt_call_args(nt, id, &argc);
+    int a1[SPL_MAX_ARITY + 2], a2[SPL_MAX_ARITY + 2];
+    if (argc > SPL_MAX_ARITY) continue;
+    for (int k = 0; k < argc; k++) a1[k] = av[k];
+    for (int k = 0; k < argc; k++) a2[k] = nt_clone_subtree(nt, a1[k]);
+    int base = nt->count;
+    int with = spl_arm(nt, id, recv, a1, argc, nt_clone_subtree(nt, blk));
+    int without = spl_arm(nt, id, recv, a2, argc, -1);
+    int pred = hwi_lread(nt, bn);
+    if (with < 0 || without < 0 || pred < 0) continue;
+    nt_node_set_int(nt, with, "pmnb_done", 1);
+    nt_node_set_int(nt, without, "pmnb_done", 1);
+    /* (first takes no block in CRuby, which drops it: the blockless arm alone) */
+    int choose = sp_streq(nm, "first") ? without : disp_choose(nt, pred, with, without);
+    long long line = nt_int(nt, id, "node_line", 0), file = nt_int(nt, id, "node_file", 0);
+    int body = nt_new_node(nt, "StatementsNode");
+    nt_node_set_arr(nt, body, "body", &choose, 1);
+    int arm = (int)nt_int(nt, id, "dyn_arm", 0);
+    const char *dn = nt_str(nt, id, "dyn_name"), *db = nt_str(nt, id, "dyn_arm_below");
+    char *aname = dn ? sp_xstrdup(dn) : NULL, *below = db ? sp_xstrdup(db) : NULL;
+    nt_node_reset_keep_loc(nt, id, "ParenthesesNode");
+    if (arm) nt_node_set_int(nt, id, "dyn_arm", arm);
+    if (aname) nt_node_set_str(nt, id, "dyn_name", aname);
+    if (below) nt_node_set_str(nt, id, "dyn_arm_below", below);
+    free(aname); free(below);
+    nt_node_set_ref(nt, id, "body", body);
+    comp_grow_node_arrays(c);
+    for (int j = base; j < nt->count; j++) {
+      c->nscope[j] = c->nscope[id];
+      nt_node_set_int(nt, j, "node_line", line);
+      nt_node_set_int(nt, j, "node_file", file);
+    }
+    changed = 1;
+  }
+  return changed;
+}
 int desugar_builtin_splat_forward(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count, changed = 0;
@@ -22312,11 +22373,35 @@ int desugar_builtin_splat_forward(Compiler *c) {
                     : rt == TY_STRING ? "String" : rt == TY_TIME ? "Time"
                     : ty_is_object(rt) && comp_ary_is_time(c, ty_object_class(rt)) &&
                       cplan_builtin_call(c, id) ? "Time" : NULL;
-    if (!cls && !tnew) continue;
+    /* A boxed receiver (a delegator's target: `target.__send__(m, *args,
+       &block)`) takes the counts of every builtin class it may hold, the
+       widest range: each size's arm is then a call with fixed arguments,
+       which the boxed routes serve, where the splat had none (#13510).
+       Not for a name the program defines: the value may be its object. */
+    char poly_lo[24], poly_hi[24];
+    int poly_recv = !cls && !tnew && rt == TY_POLY && !an_user_defines_method(c, nm);
+    if (!cls && !tnew && !poly_recv) continue;
     /* CRuby's own counts (builtin_arity.inc, dumped from ruby itself); Time.new's,
        which it does not list, as CRuby's message gives them */
     int lo = 0, hi = 0; const char *lo_exp = NULL, *hi_exp = NULL;
     if (tnew) { lo = 0; hi = 7; hi_exp = "0..7"; }
+    else if (poly_recv) {
+      static const char *const pcls[] = { "Array", "Hash", "String", "Range", NULL };
+      static const int pcore[] = { CORE_ARRAY, CORE_HASH, CORE_STRING, CORE_RANGE };
+      int any = 0;
+      for (int q = 0; pcls[q]; q++) {
+        int l2 = 0, h2 = 0; const char *le = NULL, *he = NULL;
+        if (!cls_fact_may_hold_builtin(c, recv, pcore[q])) continue;
+        if (!builtin_class_arity_spec(pcls[q], nm, &l2, &h2, &le, &he) || h2 > SPL_MAX_ARITY || !he) continue;
+        if (!any || l2 < lo) lo = l2;
+        if (!any || h2 > hi) hi = h2;
+        any = 1;
+      }
+      if (!any) continue;
+      snprintf(poly_lo, sizeof poly_lo, lo == hi ? "%d" : "%d..%d", lo, hi);
+      snprintf(poly_hi, sizeof poly_hi, lo == hi ? "%d" : "%d..%d", lo, hi);
+      lo_exp = poly_lo; hi_exp = poly_hi;
+    }
     else if (!builtin_class_arity_spec(cls, nm, &lo, &hi, &lo_exp, &hi_exp) || hi > SPL_MAX_ARITY || !hi_exp) continue;
     int base = nt->count;
     /* the receiver held once, where reading it again could answer another */

@@ -9996,7 +9996,10 @@ static void enum_chain_node(Compiler *c, LowerCtx *lc, int id) {
        answers the element or the n as the splat says; read as n, a bare max
        answered the reverse of an Integer) */
     int msplat = man == 1 && nt_kind(nt, nt_arr(nt, margs, "arguments", &man)[0]) == NK_SplatNode;
-    if (man == 1 && mbty && (mbk == NK_BlockNode || mek == NK_LocalVariableReadNode ||
+    /* (a boxed receiver's splat is split by size and its maybe-nil block by
+       desugar_poly_maybe_nil_block, each arm a form the boxed routes serve) */
+    if (msplat && infer_type(c, recv) == TY_POLY) msplat = -1;
+    if (man == 1 && msplat >= 0 && mbty && (mbk == NK_BlockNode || mek == NK_LocalVariableReadNode ||
                              mek == NK_ConstantReadNode || mek == NK_SymbolNode)) {
       int sortc = an_interpose_recv_call(c, id, "sort", -1);
       if (sortc < 0) return;
@@ -50724,7 +50727,8 @@ static void an_phase_infer_fixpoint(Compiler *c) {
     ch |= AN_PASS("desugar_hash_merge_fold", desugar_hash_merge_fold(c));       /* h.merge(a, b) -> h.merge(a).merge(b) (a program merge elsewhere) */
     ch |= AN_PASS("desugar_kernel_array_conv", desugar_kernel_array_conv(c));    /* Array(h) -> Array(h.to_ary) (Hash/String subclass's own) */
     ch |= AN_PASS("desugar_splat_to_a", desugar_splat_to_a(c));               /* [*h] -> [*h.to_a] (Hash, user #to_a) */
-    ch |= AN_PASS("desugar_builtin_splat_forward", desugar_builtin_splat_forward(c));    /* @a.m(*args, &blk) on a builtin -> one fixed arity per args.size */
+    ch |= AN_PASS("desugar_builtin_splat_forward", desugar_builtin_splat_forward(c));
+    ch |= AN_PASS("desugar_poly_maybe_nil_block", desugar_poly_maybe_nil_block(c));    /* @a.m(*args, &blk) on a builtin -> one fixed arity per args.size */
     ch |= AN_PASS("rewrite_time_maker_class_value", rewrite_time_maker_class_value(c));  /* klass.at(..) on a Class value -> Time's, or a Time subclass's */
     ch |= AN_PASS("desugar_value_callable_forwards", desugar_value_callable_forwards(c));  /* &proc -> { |x| proc.call(x) } */
     if (AN_PASS("desugar_builtin_enum_calls", desugar_builtin_enum_calls(c))) {       /* recv.m(a) { } -> __enum_m(recv, a) { } */
