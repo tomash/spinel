@@ -9096,6 +9096,7 @@ sp_File *sp_io_for_fd(sp_int fd, const char *mode, sp_bool autoclose) {SP_GC_ROO
    descriptor answers -- Tempfile.create(anonymous: true) names its unlinked
    file "#{tmpdir}/" this way. */
 sp_File *sp_File_for_fd_path(sp_int fd, const char *mode, sp_bool autoclose, const char *path) {
+  SP_GC_ROOT_STR(mode);   /* (a computed mode lives across the path copy) */
   if (path) path = sp_str_keep(path);   /* (a copy of a live payload, as File.open's) */
   SP_GC_ROOT_STR(path);
   sp_File *f = sp_io_for_fd(fd, mode, autoclose);
