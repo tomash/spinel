@@ -1,8 +1,9 @@
 # File.new(fd [, mode] [, path:, autoclose:]): a handle on the descriptor,
 # named by path: (it raised TypeError, the fd taken for a path).
-path = "/tmp/spinel_file_new_fd_#{Process.pid}"
+require "tmpdir"
+path = File.join(Dir.tmpdir, "spinel_file_new_fd_#{Process.pid}")
 f = File.open(path, "w+")
-g = File.new(f.fileno, "w+", path: "/tmp/", autoclose: false)
+g = File.new(f.fileno, "w+", path: "dir/", autoclose: false)
 p g.class, g.path, g
 g.write("hi"); g.flush
 f.rewind
