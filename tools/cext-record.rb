@@ -227,7 +227,7 @@ module CextRecord
 
   def scan(text)
     tokens = source_only(text).scan(TOKEN)
-    names = []; arities = []; ivars = []; evals = []; constants = false; computed = false; spread = false
+    names = []; arities = []; ivars = []; evals = []; constants = false; computed = false; interned = false; spread = false
     paths = []; host_open = []
     constructors = []
     tokens.each_with_index do |t, i|
@@ -252,6 +252,11 @@ module CextRecord
         constructors << count
       when "rb_intern", "rb_intern2"
         raise Refusal, "#{t}: invalid argument count" unless args.length == (t == "rb_intern2" ? 2 : 1)
+        # An ID made of a name the C code has at run time is a computed one, as SYM2ID's is.
+        unless !args[0].empty? && args[0].all? { |a| a.start_with?('"') } && (t == "rb_intern" || args[1].length == 1 && args[1][0] =~ /\A[0-9]+\z/)
+          computed = true; interned = true
+          next
+        end
         value = c_string(args[0], t)
         if t == "rb_intern2"
           size = args[1]
@@ -329,8 +334,32 @@ module CextRecord
     end
     [names.uniq.sort, arities.uniq.sort,
      {"ivars" => ivars.uniq.sort, "evals" => evals.uniq.sort, "constant_reads" => constants, "computed_ids" => computed,
-      "spread_sends" => spread, "constructors" => (constructors unless constructors.empty?),
+      "computed_interns" => (true if interned), "spread_sends" => spread, "constructors" => (constructors unless constructors.empty?),
       "paths" => paths.uniq.sort, "host_open" => host_open.uniq.sort}.compact]
+  end
+
+  # The IDs the ivar and constant calls take, by variable: [[used, "" for any other expression], [assigned a literal name],
+  # [assigned or passed anything else]]. An ivar or a constant is reached through the stub of its literal name.
+  def stub_ids(text)
+    tokens = source_only(text).scan(TOKEN)
+    used = []; literal = []; open = []
+    identifier = /\A[A-Za-z_]/
+    tokens.each_with_index do |t, i|
+      if %w[rb_ivar_get rb_ivar_set rb_const_get rb_const_get_at].include?(t) && tokens[i+1] == "("
+        id = (arguments(tokens, i+2)[0][1] || []).reject { |a| a == "(" || a == ")" }
+        next if id.length == 2 && id[0] == "rb_intern" && id[1].start_with?('"')
+        used << (!id.empty? && id.all? { |a| a =~ identifier || %w[. - >].include?(a) } ? id[-1] : "")
+      elsif t == "ID" && tokens[i+1] =~ identifier && ["(", ","].include?(tokens[tokens[i-1] == "const" ? i-2 : i-1])
+        open << tokens[i+1]
+      elsif t == "&" && tokens[i+1] =~ identifier
+        open << tokens[i+1]
+      elsif t == "=" && i > 0 && tokens[i-1] =~ identifier && tokens[i+1] != "="
+        next if tokens[i+1] == "0" && tokens[i+2] == ";"
+        named = tokens[i+1] == "rb_intern" && tokens[i+2] == "(" && tokens[i+3].to_s.start_with?('"') && tokens[i+4] == ")" && [";", ","].include?(tokens[i+5])
+        (named ? literal : open) << tokens[i-1]
+      end
+    end
+    [used.uniq, literal.uniq, open.uniq]
   end
 
   def write_atomic(path, bytes)
@@ -512,8 +541,8 @@ module CextRecord
     Dir.mktmpdir("spinel-cext-record-") do |dir|
       flags = ["-std=c11", "-O0", "-DSP_CEXT_RECORDER", "-I#{ROOT}/include", *cflags]
       flags += ["-DSP_THREADS", "-ftls-model=initial-exec"] if threaded
-      objects = []; names = []; arities = []; ivars = []; evals = []; constant_reads = false; computed_ids = false; spread_sends = false; constructors = []; callable = []
-      paths = []; host_open = []
+      objects = []; names = []; arities = []; ivars = []; evals = []; constant_reads = false; computed_ids = false; computed_interns = false; spread_sends = false; constructors = []; callable = []
+      paths = []; host_open = []; ids_used = []; ids_literal = []; ids_open = []
       sources.each_with_index do |source, i|
         source = File.expand_path(source)
         raise Refusal, "missing C source #{source}" unless File.file?(source)
@@ -537,11 +566,18 @@ module CextRecord
         ivars.concat(bridge["ivars"]); evals.concat(bridge["evals"])
         constant_reads ||= bridge["constant_reads"]
         computed_ids ||= bridge["computed_ids"]
+        computed_interns ||= bridge["computed_interns"]
+        used, literal, open = stub_ids(preprocessed)
+        ids_used.concat(used); ids_literal.concat(literal); ids_open.concat(open)
         constructors.concat(bridge.fetch("constructors", []))
         spread_sends ||= bridge["spread_sends"]
         paths.concat(bridge["paths"]); host_open.concat(bridge["host_open"])
         command(*compile, "-c", source, "-o", obj)
         objects << obj
+      end
+      # An ivar or a constant has a stub by its literal name alone, so a name interned at run time must not get to one.
+      if computed_interns && !(ids_used - (ids_literal - ids_open)).empty?
+        raise Refusal, "rb_ivar_get/rb_ivar_set/rb_const_get: beside a computed rb_intern the ID must be a literal one, or a variable only literal ones are assigned to"
       end
       rec = File.join(dir, "recorder.o")
       command(*compiler, *flags, "-I#{ROOT}/tools/cext", "-c", "#{ROOT}/tools/cext/recorder.c", "-o", rec)
