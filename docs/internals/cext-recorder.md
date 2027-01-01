@@ -204,5 +204,5 @@ Added for nokogiri (its C extension over libxml2, libxslt and libexslt):
   program, and those of a String it evaluates: a racc parser's
   `module_eval` of each `_reduce_N`), and the dispatch takes it only for a
   name the glob matches. racc's reduces are `2:_reduce_*` and `3:_reduce_*`.
-- nokogiri is built where pkg-config finds libxml2 2.13 or later, libxslt
+- nokogiri is built where pkg-config finds libxml2 2.14 or later, libxslt
   and libexslt (`LIBXML2_AVAILABLE`).

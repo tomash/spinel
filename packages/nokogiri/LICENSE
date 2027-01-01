@@ -1,3 +1,6 @@
+nokogiri is under the MIT license below. The gumbo HTML5 parser it ships,
+ext/gumbo, is under the Apache License, Version 2.0: ext/gumbo/LICENSE.
+
 The MIT License
 
 Copyright 2008 -- 2023 by Mike Dalessio, Aaron Patterson, Yoko Harada, Akinori MUSHA, John Shahid, Karol Bucek, Sam Ruby, Craig Barnes, Stephen Checkoway, Lars Kanis, Sergio Arbeo, Timothy Elliott, Nobuyoshi Nakada, Charles Nutter, Patrick Mahoney.

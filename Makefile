@@ -202,8 +202,8 @@ ifneq ($(if $(SP_USE_PROBE_CACHE),$(strip $(SP_CACHED_PROBE_KEY)),__no_cache__),
   SQLITE3_CFLAGS := $(shell pkg-config --cflags sqlite3 2>/dev/null)
   SQLITE3_LIBS := $(shell pkg-config --libs sqlite3 2>/dev/null || echo -lsqlite3)
   SQLITE3_AVAILABLE := $(shell $(SP_ORIG_ENV_SH) d=$$(mktemp -d) && printf '\043include <sqlite3.h>\nint main(void){return sqlite3_libversion_number()==0;}\n' > $$d/p.c 2>/dev/null && $(CC) $(SQLITE3_CFLAGS) $$d/p.c $(SQLITE3_LIBS) -o $$d/p >/dev/null 2>&1 && echo yes; rm -rf $$d)
-  # nokogiri's extension: libxml2 2.13 or later (xmlCtxtSetOptions), libxslt and libexslt
-  LIBXML2_AVAILABLE := $(shell $(SP_ORIG_ENV_SH) pkg-config --atleast-version=2.13 libxml-2.0 2>/dev/null && pkg-config --exists libxslt libexslt 2>/dev/null && echo yes)
+  # nokogiri's extension: libxml2 2.14 or later (xmlCtxtGetOptions), libxslt and libexslt
+  LIBXML2_AVAILABLE := $(shell $(SP_ORIG_ENV_SH) pkg-config --atleast-version=2.14 libxml-2.0 2>/dev/null && pkg-config --exists libxslt libexslt 2>/dev/null && echo yes)
   # GCC 16 at -O2 turns a call through a function pointer loaded from a structure
   # into a direct reference to the function it guesses is stored there. The
   # reference holds the function's section in the link: through a Hash's default
@@ -295,7 +295,7 @@ BUNDLED_CEXT_PKGS := racc
 ifeq ($(SQLITE3_AVAILABLE),yes)
 BUNDLED_CEXT_PKGS += sqlite3
 endif
-# nokogiri's is built where pkg-config finds libxml2 2.13+, libxslt and libexslt
+# nokogiri's is built where pkg-config finds libxml2 2.14+, libxslt and libexslt
 ifeq ($(LIBXML2_AVAILABLE),yes)
 BUNDLED_CEXT_PKGS += nokogiri
 endif

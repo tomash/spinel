@@ -3,7 +3,7 @@
 nokogiri 1.20.0, vendored as sqlite3-ruby is: the gem's Ruby (`nokogiri.rb`,
 `nokogiri/`), its C extension (`ext/nokogiri`) and the gumbo HTML5 parser it
 ships (`ext/gumbo`). `make` compiles the extension through the C extension
-layer (docs/internals/cext-recorder.md) against the system libxml2 (2.13 or
+layer (docs/internals/cext-recorder.md) against the system libxml2 (2.14 or
 later), libxslt and libexslt, where pkg-config finds them
 (`LIBXML2_AVAILABLE`); elsewhere `require "nokogiri"` fails to load and the
 package's tests are skipped.
