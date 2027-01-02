@@ -63,10 +63,12 @@ The gem's Ruby is changed where spinel cannot compile it, each change marked
   (the name is an element's); `visit_function_*` / `visit_pseudo_class_*`
   hooks of an `XPathVisitor` subclass.
 
-Two lines of the C are changed, marked `spinel:` in `ext/nokogiri/nokogiri.c`:
+In `ext/nokogiri/nokogiri.c`,
 `LIBXML_LOADED_VERSION` and `LIBXSLT_LOADED_VERSION` are the headers'
 versions, as the `COMPILED` ones are (the recorder runs Init at build time and
-reads no shared library's data).
+reads no shared library's data). In `ext/nokogiri/xml_dtd.c`, two copier
+callbacks rename their local `rb_hash` so the recorder can distinguish it
+from the Ruby C API function.
 
 See the nokogiri row of docs/limitations.md.
 

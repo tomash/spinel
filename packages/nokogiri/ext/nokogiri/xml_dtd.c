@@ -2,10 +2,11 @@
 
 VALUE cNokogiriXmlDtd;
 
+/* spinel: both copier locals avoid the Ruby C API name rb_hash. */
 static void
 notation_copier(void *c_notation_ptr, void *rb_hash_ptr, const xmlChar *name)
 {
-  VALUE rb_hash = (VALUE)rb_hash_ptr;
+  VALUE destination = (VALUE)rb_hash_ptr;
   xmlNotationPtr c_notation = (xmlNotationPtr)c_notation_ptr;
   VALUE rb_notation;
   VALUE cNokogiriXmlNotation;
@@ -18,18 +19,18 @@ notation_copier(void *c_notation_ptr, void *rb_hash_ptr, const xmlChar *name)
   cNokogiriXmlNotation = rb_const_get_at(mNokogiriXml, rb_intern("Notation"));
   rb_notation = rb_class_new_instance(3, rb_constructor_args, cNokogiriXmlNotation);
 
-  rb_hash_aset(rb_hash, NOKOGIRI_STR_NEW2(name), rb_notation);
+  rb_hash_aset(destination, NOKOGIRI_STR_NEW2(name), rb_notation);
 }
 
 static void
 element_copier(void *c_node_ptr, void *rb_hash_ptr, const xmlChar *c_name)
 {
-  VALUE rb_hash = (VALUE)rb_hash_ptr;
+  VALUE destination = (VALUE)rb_hash_ptr;
   xmlNodePtr c_node = (xmlNodePtr)c_node_ptr;
 
   VALUE rb_node = noko_xml_node_wrap(Qnil, c_node);
 
-  rb_hash_aset(rb_hash, NOKOGIRI_STR_NEW2(c_name), rb_node);
+  rb_hash_aset(destination, NOKOGIRI_STR_NEW2(c_name), rb_node);
 }
 
 /*
